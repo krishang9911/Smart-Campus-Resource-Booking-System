@@ -24,7 +24,9 @@ const pool = mysql.createPool({
   ...(process.env.DB_SSL === 'true' ? { ssl: {} } : {}),
   waitForConnections: true,
   connectionLimit: 10,
-  queueLimit: 0
+  queueLimit: 0,
+  enableKeepAlive: true,
+  keepAliveInitialDelay: 10000
 });
 
 app.use(cors());
@@ -163,6 +165,9 @@ app.post('/api/login', async (req, res) => {
     return res.status(200).json({ token, user });
   } catch (error) {
     console.error('Failed to sign in:', { code: error.code, sqlMessage: error.sqlMessage });
+    if (error.code === 'ECONNREFUSED' || error.code === 'PROTOCOL_CONNECTION_LOST' || error.code === 'ECONNRESET') {
+      return res.status(503).json({ error: 'Database is currently unavailable. Please try again shortly.' });
+    }
     return res.status(500).json({ error: 'Unable to sign in.' });
   }
 });
@@ -361,6 +366,7 @@ app.get('/api/bookings', authenticate, async (req, res) => {
       CONCAT(u.first_name, ' ', u.last_name) AS booked_by,
       u.email AS user_email,
       LOWER(ur.role_name) AS requester_role,
+      bi.booking_item_id,
       bi.resource_id,
       r.resource_name,
       r.resource_code,
@@ -369,10 +375,13 @@ app.get('/api/bookings', authenticate, async (req, res) => {
       DATE_FORMAT(b.end_time, '%Y-%m-%d %H:%i:%s') AS end_time,
       b.purpose,
       b.status,
-      b.rejection_reason,
+      COALESCE(b.rejection_reason, CASE WHEN ap.decision = 'rejected' THEN ap.remarks END) AS rejection_reason,
       CONCAT(u.first_name, ' ', u.last_name) AS full_name,
+      ap.approver_id,
       CONCAT(du.first_name, ' ', du.last_name) AS decided_by_name,
+      du.email AS decided_by_email,
       LOWER(dr.role_name) AS decided_by_role,
+      cn.cancelled_by,
       LOWER(cr.role_name) AS cancelled_by_role
     FROM BOOKING AS b
     JOIN \`USER\` AS u ON u.user_id = b.user_id
@@ -383,7 +392,12 @@ app.get('/api/bookings', authenticate, async (req, res) => {
     LEFT JOIN CANCELLATION AS cn ON cn.booking_id = b.booking_id
     LEFT JOIN \`USER\` AS cu ON cu.user_id = cn.cancelled_by
     LEFT JOIN ROLE AS cr ON cr.role_id = cu.role_id
-    LEFT JOIN BOOKING_ITEM AS bi ON bi.booking_id = b.booking_id
+    LEFT JOIN (
+      SELECT booking_id, MAX(booking_item_id) AS booking_item_id
+      FROM BOOKING_ITEM
+      GROUP BY booking_id
+    ) AS bi_latest ON bi_latest.booking_id = b.booking_id
+    LEFT JOIN BOOKING_ITEM AS bi ON bi.booking_item_id = bi_latest.booking_item_id
     LEFT JOIN RESOURCE AS r ON r.resource_id = bi.resource_id
     ${isAdmin ? '' : isFaculty
       ? "WHERE b.user_id = ? OR (LOWER(b.status) = 'pending' AND LOWER(ur.role_name) = 'student')"
@@ -458,11 +472,35 @@ app.patch('/api/bookings/:id/decision', authenticate, async (req, res) => {
     }
 
     const currentStatus = String(owners[0].status || '').toLowerCase();
-    if (decision === 'approved' && ['cancelled', 'rejected'].includes(currentStatus)) {
+    if (['cancelled', 'completed'].includes(currentStatus)) {
+      return res.status(409).json({ error: `Cannot modify a ${currentStatus} booking.` });
+    }
+    if (decision === 'approved' && currentStatus === 'rejected') {
       return res.status(400).json({ error: 'Cannot approve a cancelled or rejected booking.' });
+    }
+    if (decision === 'approved' && ['confirmed', 'approved'].includes(currentStatus)) {
+      return res.status(409).json({ error: 'Booking is already approved.' });
+    }
+    if (decision === 'rejected' && currentStatus === 'rejected') {
+      return res.status(409).json({ error: 'Booking is already rejected.' });
     }
     if (currentStatus === 'pending' || !isAdmin) {
       connection = await pool.getConnection();
+      if (decision === 'approved') {
+        const [itemResources] = await connection.execute(
+          `SELECT bi.resource_id, r.status
+           FROM BOOKING_ITEM AS bi
+           LEFT JOIN RESOURCE AS r ON r.resource_id = bi.resource_id
+           WHERE bi.booking_id = ?`,
+          [bookingId]
+        );
+        if (!itemResources.length || itemResources.some((row) => !row.status)) {
+          return res.status(409).json({ error: 'Booking references a resource that does not exist.' });
+        }
+        if (itemResources.some((row) => String(row.status).toLowerCase() !== 'available')) {
+          return res.status(409).json({ error: 'Resource is not available for booking.' });
+        }
+      }
       await connection.query(
         'CALL sp_approve_booking(?, ?, ?, ?, @approval_status_code, @approval_message)',
         [bookingId, req.user.user_id, decision, remarks]
@@ -536,7 +574,7 @@ app.patch('/api/bookings/:id/decision', authenticate, async (req, res) => {
          JOIN BOOKING AS existing_booking
            ON existing_item.booking_id = existing_booking.booking_id
          WHERE target_item.booking_id = ?
-           AND existing_booking.status IN ('confirmed', 'completed')
+           AND LOWER(existing_booking.status) IN ('confirmed', 'approved', 'completed')
            AND target_item.start_time < existing_item.end_time
            AND target_item.end_time > existing_item.start_time`,
         [bookingId]
@@ -624,7 +662,7 @@ app.patch('/api/bookings/:id/decision', authenticate, async (req, res) => {
       }
     }
     console.error('Failed to process booking decision:', { code: error.code, sqlMessage: error.sqlMessage });
-    return res.status(500).json({ error: error.sqlMessage || 'Unable to process booking decision.' });
+    return res.status(500).json({ error: 'Unable to process booking decision. Please try again.' });
   } finally {
     if (connection) connection.release();
   }
@@ -647,7 +685,8 @@ function normalizeDateTime(value) {
     return null;
   }
 
-  const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value);
+  const trimmed = value.trim();
+  const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed);
   if (!match || !isValidDate(match[1])) {
     return null;
   }
@@ -663,6 +702,13 @@ function normalizeDateTime(value) {
     value: `${match[1]} ${match[2]}:${match[3]}:${String(second).padStart(2, '0')}`,
     date: match[1]
   };
+}
+
+function parseWallClockUtcMs(normalizedSqlDateTime) {
+  const [datePart, timePart] = normalizedSqlDateTime.split(' ');
+  const [year, month, day] = datePart.split('-').map(Number);
+  const [hour, minute, second] = timePart.split(':').map(Number);
+  return Date.UTC(year, month - 1, day, hour, minute, second);
 }
 
 function validateBooking(body) {
@@ -715,19 +761,20 @@ function getProcedureResultSets(result) {
 }
 
 app.post('/api/bookings', authenticate, async (req, res) => {
-  const startTime = req.body && req.body.start_time;
-  const endTime = req.body && req.body.end_time;
-  const normalizedStartInput = normalizeDateTime(startTime);
-  const normalizedEndInput = normalizeDateTime(endTime);
-  const startDate = normalizedStartInput ? new Date(normalizedStartInput.value.replace(' ', 'T')) : new Date(NaN);
-  const endDate = normalizedEndInput ? new Date(normalizedEndInput.value.replace(' ', 'T')) : new Date(NaN);
-  if (
-    !normalizedStartInput
-    || !normalizedEndInput
-    || !Number.isFinite(startDate.getTime())
-    || !Number.isFinite(endDate.getTime())
-    || endDate <= startDate
-  ) {
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    return res.status(400).json({ success: false, error: 'A JSON object is required.' });
+  }
+
+  const bookingBody = { ...req.body, user_id: req.user.user_id };
+  const validation = validateBooking(bookingBody);
+  if (validation.error) {
+    return res.status(400).json({ success: false, error: validation.error });
+  }
+
+  const [, resourceId, , normalizedStart, normalizedEnd] = validation.values;
+  const startDate = new Date(normalizedStart.replace(' ', 'T'));
+  const endDate = new Date(normalizedEnd.replace(' ', 'T'));
+  if (!Number.isFinite(startDate.getTime()) || !Number.isFinite(endDate.getTime()) || endDate <= startDate) {
     return res.status(400).json({ error: 'End time must be strictly after start time.' });
   }
 
@@ -744,30 +791,37 @@ app.post('/api/bookings', authenticate, async (req, res) => {
     });
   }
 
-  const bookingBody = { ...req.body, user_id: req.user.user_id };
-  const validation = validateBooking(bookingBody);
-  if (validation.error) {
-    return res.status(400).json({ success: false, error: validation.error });
-  }
-
   try {
-    const [roleRows] = await pool.execute(
-      `SELECT r.role_name, r.requires_approval, r.max_booking_hours, r.max_advance_days, r.concurrent_bookings
-       FROM \`USER\` AS u
-       JOIN ROLE AS r ON r.role_id = u.role_id
-       WHERE u.user_id = ?
-       LIMIT 1`,
-      [req.user.user_id]
-    );
+    const [[roleRows], [resourceRows]] = await Promise.all([
+      pool.execute(
+        `SELECT r.role_name, r.requires_approval, r.max_booking_hours, r.max_advance_days, r.concurrent_bookings
+         FROM \`USER\` AS u
+         JOIN ROLE AS r ON r.role_id = u.role_id
+         WHERE u.user_id = ?
+         LIMIT 1`,
+        [req.user.user_id]
+      ),
+      pool.execute(
+        'SELECT resource_id, status FROM RESOURCE WHERE resource_id = ? LIMIT 1',
+        [resourceId]
+      )
+    ]);
+
+    if (!resourceRows.length) {
+      return res.status(404).json({ error: 'Selected resource does not exist.' });
+    }
+    if (String(resourceRows[0].status || '').toLowerCase() !== 'available') {
+      return res.status(409).json({ error: 'This resource is currently unavailable for booking.' });
+    }
+
     const maxBookingHours = roleRows.length ? Number(roleRows[0].max_booking_hours) : null;
-    const durationHours = (endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60);
-    if (Number.isFinite(maxBookingHours) && maxBookingHours > 0 && durationHours > maxBookingHours) {
+    const durationMs = parseWallClockUtcMs(normalizedEnd) - parseWallClockUtcMs(normalizedStart);
+    if (Number.isFinite(maxBookingHours) && maxBookingHours > 0 && durationMs > maxBookingHours * 60 * 60 * 1000) {
       return res.status(400).json({
         error: `Exceeds your role's maximum booking duration of ${maxBookingHours} hours.`
       });
     }
 
-    const [, resourceId, , normalizedStart, normalizedEnd] = validation.values;
     const maxAdvanceDays = roleRows.length ? Number(roleRows[0].max_advance_days) : null;
     if (Number.isFinite(maxAdvanceDays) && maxAdvanceDays > 0) {
       const todayLocalUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
@@ -785,6 +839,21 @@ app.post('/api/bookings', authenticate, async (req, res) => {
           error: `Advance booking limit exceeded. Your role can book up to ${maxAdvanceDays} days in advance (latest allowed: ${latestAllowed}).`
         });
       }
+    }
+
+    const [[maintRow]] = await pool.execute(
+      `SELECT COUNT(*) AS conflict_count
+       FROM MAINTENANCE
+       WHERE resource_id = ?
+         AND LOWER(status) IN ('open', 'in_progress')
+         AND ? < COALESCE(resolved_at, '2099-12-31 23:59:59')
+         AND ? > reported_at`,
+      [resourceId, normalizedStart, normalizedEnd]
+    );
+    if (Number(maintRow?.conflict_count) > 0) {
+      return res.status(409).json({
+        error: 'This resource is scheduled for or undergoing maintenance during the selected time range.'
+      });
     }
     const [overlapRows] = await pool.execute(
       `SELECT b.booking_id, LOWER(b.status) AS status
@@ -904,7 +973,22 @@ app.post('/api/bookings', authenticate, async (req, res) => {
       sqlMessage: error.sqlMessage
     });
     if (error.code === 'ER_SIGNAL_EXCEPTION') {
-      return res.status(409).json({ error: error.sqlMessage });
+      const msg = String(error.sqlMessage || '');
+      if (/does not exist/i.test(msg)) return res.status(404).json({ error: 'Selected resource does not exist.' });
+      if (/end time must be later/i.test(msg)) return res.status(400).json({ error: 'End time must be strictly after start time.' });
+      if (/not available/i.test(msg)) return res.status(409).json({ error: 'This resource is currently unavailable for booking.' });
+      if (/already booked/i.test(msg)) return res.status(409).json({ error: 'This resource is already booked for the requested time range.' });
+      return res.status(409).json({ error: 'This booking request conflicts with an existing reservation or policy.' });
+    }
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({
+        error: 'This booking conflicts with an existing reservation record. Please try again.'
+      });
+    }
+    if (error.code === 'ER_LOCK_DEADLOCK' || error.code === 'ER_LOCK_WAIT_TIMEOUT') {
+      return res.status(409).json({
+        error: 'Another booking request is being processed for this resource. Please try again.'
+      });
     }
     if (error.code === 'ER_CHECK_CONSTRAINT_VIOLATED') {
       return res.status(400).json({
@@ -914,7 +998,10 @@ app.post('/api/bookings', authenticate, async (req, res) => {
     if (error.code === 'ER_NO_REFERENCED_ROW_2') {
       return res.status(400).json({ error: 'Selected User ID or Resource ID does not exist.' });
     }
-    return res.status(500).json({ error: error.sqlMessage || 'Unable to create booking.' });
+    if (error.code === 'ECONNREFUSED' || error.code === 'PROTOCOL_CONNECTION_LOST' || error.code === 'ECONNRESET') {
+      return res.status(503).json({ error: 'Database connection was temporarily interrupted. Please try again.' });
+    }
+    return res.status(500).json({ error: 'Unable to create booking. Please try again.' });
   }
 });
 
@@ -948,28 +1035,46 @@ app.delete('/api/bookings/:id', authenticate, async (req, res) => {
       return res.status(403).json({ error: 'Forbidden: you can only cancel your own bookings.' });
     }
 
-    if (!['pending', 'confirmed'].includes(bookings[0].status)) {
+    const currentStatus = String(bookings[0].status || '').toLowerCase();
+    if (!['pending', 'confirmed', 'approved'].includes(currentStatus)) {
       await connection.query('ROLLBACK');
       transactionStarted = false;
       return res.status(409).json({ error: 'Only pending or approved bookings can be cancelled.' });
     }
 
-    await connection.execute(
-      "UPDATE BOOKING SET status = 'cancelled' WHERE booking_id = ?",
-      [bookingId]
-    );
+    const [updateResult] = canCancelAny
+      ? await connection.execute(
+          "UPDATE BOOKING SET status = 'cancelled' WHERE booking_id = ? AND LOWER(status) IN ('pending', 'confirmed', 'approved')",
+          [bookingId]
+        )
+      : await connection.execute(
+          "UPDATE BOOKING SET status = 'cancelled' WHERE booking_id = ? AND user_id = ? AND LOWER(status) IN ('pending', 'confirmed', 'approved')",
+          [bookingId, req.user.user_id]
+        );
+
+    if (updateResult.affectedRows !== 1) {
+      await connection.query('ROLLBACK');
+      transactionStarted = false;
+      return res.status(409).json({ error: 'Booking could not be cancelled because its status changed.' });
+    }
 
     // Full MySQL installs the cancellation trigger from 03_triggers_and_rbac.sql.
     // Some free managed MySQL tiers do not allow triggers, so write the same
-    // records here when the trigger has not already created them.
+    // records here when the trigger has not already created them. When an Admin
+    // cancels another user's booking, ensure CANCELLATION records the actual actor.
     const [cancellations] = await connection.execute(
-      'SELECT cancellation_id FROM CANCELLATION WHERE booking_id = ? LIMIT 1',
+      'SELECT cancellation_id, cancelled_by FROM CANCELLATION WHERE booking_id = ? LIMIT 1',
       [bookingId]
     );
     if (!cancellations.length) {
       await connection.execute(
         'INSERT INTO CANCELLATION (booking_id, cancelled_by, reason) VALUES (?, ?, ?)',
         [bookingId, req.user.user_id, 'Cancelled through the booking dashboard']
+      );
+    } else if (Number(cancellations[0].cancelled_by) !== Number(req.user.user_id)) {
+      await connection.execute(
+        'UPDATE CANCELLATION SET cancelled_by = ?, reason = ? WHERE booking_id = ?',
+        [req.user.user_id, 'Cancelled through the booking dashboard', bookingId]
       );
     }
 
@@ -1017,17 +1122,10 @@ app.delete('/api/bookings/:id', authenticate, async (req, res) => {
       code: error.code,
       sqlMessage: error.sqlMessage
     });
-    return res.status(500).json({ error: error.sqlMessage || 'Unable to cancel booking.' });
+    return res.status(500).json({ error: 'Unable to cancel booking. Please try again.' });
   } finally {
     if (connection) connection.release();
   }
-});
-
-app.use((error, req, res, next) => {
-  if (error instanceof SyntaxError && error.status === 400 && 'body' in error) {
-    return res.status(400).json({ success: false, error: 'Request body must contain valid JSON.' });
-  }
-  return next(error);
 });
 
 const FALLBACK_MAINTENANCE_SEED = [
@@ -1035,7 +1133,6 @@ const FALLBACK_MAINTENANCE_SEED = [
     report_id: 'MR-2026-001',
     resource_id: 1,
     resource_code: 'LAB-CMP-01',
-    equipment_name: 'Computer Lab 1',
     resource_name: 'Computer Lab 1',
     category: 'Labs',
     issue_summary: 'Lab PC SSD upgrade and OS image check',
@@ -1043,7 +1140,7 @@ const FALLBACK_MAINTENANCE_SEED = [
     status: 'Completed',
     inspection_date: new Date('2026-11-15T13:00:00Z'),
     technician: { name: 'Ramesh Yadav', staff_id: 'TECH-09' },
-    sensor_telemetry: { workstations_checked: 60, avg_boot_time_sec: 14.2, avg_temp_celsius: 46.5 },
+    telemetry: { workstations_checked: 60, avg_boot_time_sec: 14.2, avg_temp_celsius: 46.5 },
     checklist: [
       { check_item: 'SSD health and boot speed check', passed: true, notes: 'Upgraded failing drives and verified OS image.' },
       { check_item: 'Ethernet port and UPS backup check', passed: true, notes: 'All lab benches online.' }
@@ -1052,6 +1149,23 @@ const FALLBACK_MAINTENANCE_SEED = [
     downtime_hours: 4.0
   }
 ];
+
+async function resetMongoConnection() {
+  maintenanceCollection = null;
+  if (mongoClient) {
+    try {
+      await mongoClient.close();
+    } catch (_) {}
+    mongoClient = null;
+  }
+}
+
+function isMongoConnectionError(error) {
+  const name = String(error?.name || '');
+  const message = String(error?.message || '');
+  return /ServerSelection|Network|Topology|Pool|Timeout|Connection/i.test(name)
+    || /ECONNREFUSED|ECONNRESET|ETIMEDOUT|topology was destroyed|client must be connected/i.test(message);
+}
 
 async function getMaintenanceCollection() {
   if (maintenanceCollection) {
@@ -1077,13 +1191,7 @@ async function getMaintenanceCollection() {
     return maintenanceCollection;
   } catch (error) {
     console.warn('MongoDB unavailable (graceful fallback active):', error.message);
-    if (mongoClient) {
-      try {
-        await mongoClient.close();
-      } catch (_) {}
-    }
-    mongoClient = null;
-    maintenanceCollection = null;
+    await resetMongoConnection();
     return null;
   }
 }
@@ -1091,6 +1199,12 @@ async function getMaintenanceCollection() {
 function normalizeSeverity(value) {
   if (typeof value !== 'string') return null;
   const map = { low: 'Low', medium: 'Medium', high: 'High', critical: 'Critical' };
+  return map[value.trim().toLowerCase()] || null;
+}
+
+function normalizeMaintenanceStatus(value) {
+  if (typeof value !== 'string') return null;
+  const map = { open: 'Open', in_progress: 'In_Progress', 'in progress': 'In_Progress', completed: 'Completed' };
   return map[value.trim().toLowerCase()] || null;
 }
 
@@ -1108,7 +1222,7 @@ app.get('/api/maintenance-reports', async (req, res) => {
 
   try {
     const [reports, facetResult] = await Promise.all([
-      col.find({}).sort({ created_at: -1, inspection_date: -1, _id: -1 }).toArray(),
+      col.find({}).sort({ inspection_date: -1, _id: -1 }).toArray(),
       col.aggregate([
         {
           $facet: {
@@ -1188,7 +1302,16 @@ app.get('/api/maintenance-reports', async (req, res) => {
     });
   } catch (error) {
     console.error('Failed to fetch maintenance reports from MongoDB:', error.message);
-    maintenanceCollection = null;
+    await resetMongoConnection();
+    if (isMongoConnectionError(error)) {
+      return res.status(503).json({
+        success: false,
+        mongo_connected: false,
+        error: 'MongoDB service is currently unavailable.',
+        reports: [],
+        breakdown: { by_severity: [], by_status: [], by_severity_and_status: [] }
+      });
+    }
     return res.status(500).json({ success: false, error: 'Unable to fetch maintenance reports.' });
   }
 });
@@ -1204,9 +1327,7 @@ app.post('/api/maintenance-reports', async (req, res) => {
     return res.status(400).json({ success: false, error: 'resource_id must be a positive integer.' });
   }
 
-  const resourceName = typeof body.resource_name === 'string' && body.resource_name.trim()
-    ? body.resource_name.trim()
-    : (typeof body.equipment_name === 'string' && body.equipment_name.trim() ? body.equipment_name.trim() : '');
+  const resourceName = typeof body.resource_name === 'string' ? body.resource_name.trim() : '';
   if (!resourceName) {
     return res.status(400).json({ success: false, error: 'resource_name is required.' });
   }
@@ -1221,6 +1342,13 @@ app.post('/api/maintenance-reports', async (req, res) => {
     return res.status(400).json({ success: false, error: 'severity must be one of Low, Medium, High, or Critical.' });
   }
 
+  const status = body.status === undefined || body.status === null || (typeof body.status === 'string' && !body.status.trim())
+    ? 'Open'
+    : normalizeMaintenanceStatus(body.status);
+  if (!status) {
+    return res.status(400).json({ success: false, error: 'status must be one of Open, In_Progress, or Completed.' });
+  }
+
   let technician;
   if (typeof body.technician === 'string' && body.technician.trim()) {
     technician = { name: body.technician.trim() };
@@ -1232,13 +1360,24 @@ app.post('/api/maintenance-reports', async (req, res) => {
 
   const telemetry = (body.telemetry && typeof body.telemetry === 'object' && !Array.isArray(body.telemetry))
     ? body.telemetry
-    : ((body.sensor_telemetry && typeof body.sensor_telemetry === 'object' && !Array.isArray(body.sensor_telemetry))
-        ? body.sensor_telemetry
-        : {});
+    : {};
 
   const checklist = Array.isArray(body.checklist) ? body.checklist : [];
   if (body.checklist !== undefined && !Array.isArray(body.checklist)) {
     return res.status(400).json({ success: false, error: 'checklist must be an array.' });
+  }
+
+  const parsedCost = body.total_cost_usd === undefined || body.total_cost_usd === null || body.total_cost_usd === ''
+    ? 0
+    : (typeof body.total_cost_usd === 'boolean' ? NaN : Number(body.total_cost_usd));
+  const parsedDowntime = body.downtime_hours === undefined || body.downtime_hours === null || body.downtime_hours === ''
+    ? 0
+    : (typeof body.downtime_hours === 'boolean' ? NaN : Number(body.downtime_hours));
+  if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+    return res.status(400).json({ success: false, error: 'total_cost_usd must be a non-negative number.' });
+  }
+  if (!Number.isFinite(parsedDowntime) || parsedDowntime < 0) {
+    return res.status(400).json({ success: false, error: 'downtime_hours must be a non-negative number.' });
   }
 
   const col = await getMaintenanceCollection();
@@ -1260,22 +1399,19 @@ app.post('/api/maintenance-reports', async (req, res) => {
       ? { resource_code: body.resource_code.trim() }
       : {}),
     resource_name: resourceName,
-    equipment_name: resourceName,
     ...(typeof body.category === 'string' && body.category.trim()
       ? { category: body.category.trim() }
       : {}),
     issue_summary: issueSummary,
     severity,
-    status: typeof body.status === 'string' && body.status.trim() ? body.status.trim() : 'Open',
+    status,
     inspection_date: now,
-    created_at: now,
     technician,
     telemetry,
-    sensor_telemetry: telemetry,
     checklist,
     ...(Array.isArray(body.parts_replaced) ? { parts_replaced: body.parts_replaced } : {}),
-    total_cost_usd: Number.isFinite(Number(body.total_cost_usd)) ? Number(body.total_cost_usd) : 0,
-    downtime_hours: Number.isFinite(Number(body.downtime_hours)) ? Number(body.downtime_hours) : 0
+    total_cost_usd: parsedCost,
+    downtime_hours: parsedDowntime
   };
 
   try {
@@ -1288,10 +1424,29 @@ app.post('/api/maintenance-reports', async (req, res) => {
       report: doc
     });
   } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).json({ success: false, error: 'A maintenance report with this report_id already exists.' });
+    }
     console.error('Failed to insert maintenance report into MongoDB:', error.message);
-    maintenanceCollection = null;
+    await resetMongoConnection();
+    if (isMongoConnectionError(error)) {
+      return res.status(503).json({
+        success: false,
+        mongo_connected: false,
+        error: 'MongoDB service is currently unavailable.'
+      });
+    }
     return res.status(500).json({ success: false, error: 'Unable to save maintenance report.' });
   }
+});
+
+app.use((error, req, res, next) => {
+  if (error instanceof SyntaxError && error.status === 400 && 'body' in error) {
+    return res.status(400).json({ success: false, error: 'Request body must contain valid JSON.' });
+  }
+  console.error('Unhandled server error:', error?.message || error);
+  if (res.headersSent) return next(error);
+  return res.status(500).json({ success: false, error: 'An unexpected server error occurred.' });
 });
 
 app.listen(port, async () => {

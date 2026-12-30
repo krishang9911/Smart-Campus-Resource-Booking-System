@@ -46,9 +46,12 @@ function dateWindow(start, end) {
   const a = new Date(String(start).replace(' ', 'T'));
   const b = new Date(String(end).replace(' ', 'T'));
   if (Number.isNaN(a.getTime()) || Number.isNaN(b.getTime())) return `${start} → ${end}`;
-  const day = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(a);
-  const time = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' });
-  return `${day} · ${time.format(a)}–${time.format(b)}`;
+  const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+  const timeFmt = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' });
+  if (a.getFullYear() !== b.getFullYear() || a.getMonth() !== b.getMonth() || a.getDate() !== b.getDate()) {
+    return `${dateFmt.format(a)}, ${timeFmt.format(a)} – ${dateFmt.format(b)}, ${timeFmt.format(b)}`;
+  }
+  return `${dateFmt.format(a)} · ${timeFmt.format(a)}–${timeFmt.format(b)}`;
 }
 
 function toSqlDateTime(value) {
@@ -147,11 +150,15 @@ function App() {
   });
   const [purpose, setPurpose] = useState('');
   const [bookingBusy, setBookingBusy] = useState(false);
+  const [bookingsVersion, setBookingsVersion] = useState(0);
   const [filter, setFilter] = useState('pending');
   const [decisionBusy, setDecisionBusy] = useState(null);
+  const [statusBusyId, setStatusBusyId] = useState(null);
   const [rejectTarget, setRejectTarget] = useState(null);
   const [maintenanceError, setMaintenanceError] = useState('');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const bookingSubmittingRef = useRef(false);
+  const decisionInFlightRef = useRef(null);
   const isLoggedIn = Boolean(user);
 
   useLayoutEffect(() => {
@@ -226,6 +233,20 @@ function App() {
     setBookings([]);
     setResourceList([]);
     setReports([]);
+    setResourceError('');
+    setBookingError('');
+    setBookingSubmitNotice(null);
+    setMaintenanceError('');
+    setSelectedResource('');
+    setPurpose('');
+    setSearch('');
+    setCategory('');
+    setAvailability('');
+    setRejectTarget(null);
+    setDecisionBusy(null);
+    setStatusBusyId(null);
+    bookingSubmittingRef.current = false;
+    decisionInFlightRef.current = null;
     localStorage.removeItem('campusBookingToken');
     localStorage.removeItem('campusBookingUser');
     setViewState('resources');
@@ -361,12 +382,18 @@ function App() {
 
   async function submitBooking(event) {
     event.preventDefault();
+    if (bookingSubmittingRef.current || bookingBusy) return;
     setBookingError('');
     setBookingSubmitNotice(null);
     const now = new Date();
     const currentMinDate = new Date(toLocalInput(now));
+    const resource = resourceList.find((item) => Number(item.resource_id) === Number(selectedResource));
     if (!selectedResource || !startTime || !endTime || new Date(startTime) >= new Date(endTime)) {
       pushToast('bad', 'Please fix the highlighted fields.');
+      return;
+    }
+    if (resource && !['available', 'active'].includes(String(resource.status || '').toLowerCase())) {
+      pushToast('bad', 'This resource is currently unavailable for booking.');
       return;
     }
     if (new Date(startTime).getTime() < currentMinDate.getTime()) {
@@ -377,8 +404,8 @@ function App() {
       pushToast('bad', 'End time must be in the future.');
       return;
     }
+    bookingSubmittingRef.current = true;
     setBookingBusy(true);
-    const resource = resourceList.find((item) => Number(item.resource_id) === Number(selectedResource));
     const start = toSqlDateTime(startTime);
     const end = toSqlDateTime(endTime);
     try {
@@ -393,6 +420,7 @@ function App() {
         refreshResources(search.trim())
       ]);
       setBookings(Array.isArray(refreshedBookings) ? refreshedBookings : []);
+      setBookingsVersion((v) => v + 1);
       setView('bookings');
     } catch (error) {
       if (error.status !== 401) {
@@ -407,11 +435,17 @@ function App() {
           pushToast('bad', error.status === 409 && error.conflictType !== 'concurrent_limit' ? `Time conflict: ${error.message}` : error.message);
         }
       }
-    } finally { setBookingBusy(false); }
+    } finally {
+      bookingSubmittingRef.current = false;
+      setBookingBusy(false);
+    }
   }
 
   async function cancelBooking(booking) {
+    if (!booking?.booking_id || decisionInFlightRef.current === booking.booking_id) return;
     if (!window.confirm(`Cancel booking #${booking.booking_id}? This releases the reserved time slot.`)) return;
+    decisionInFlightRef.current = booking.booking_id;
+    setDecisionBusy(booking.booking_id);
     try {
       const result = await request(`/bookings/${booking.booking_id}`, { method: 'DELETE' });
       pushToast('ok', result.message || `Booking #${booking.booking_id} cancelled.`);
@@ -421,24 +455,38 @@ function App() {
         refreshResources(search.trim())
       ]);
       setBookings(Array.isArray(refreshedBookings) ? refreshedBookings : []);
-    } catch (error) { if (error.status !== 401) pushToast('bad', error.message); }
+      setBookingsVersion((v) => v + 1);
+    } catch (error) {
+      if (error.status !== 401) pushToast('bad', error.message);
+    } finally {
+      decisionInFlightRef.current = null;
+      setDecisionBusy(null);
+    }
   }
 
   async function changeResourceStatus(resource, nextStatus) {
+    if (!resource?.resource_id || statusBusyId === resource.resource_id) return;
+    setStatusBusyId(resource.resource_id);
     try {
       await request(`/resources/${resource.resource_id}/status`, { method: 'PATCH', body: { status: nextStatus } });
       pushToast('ok', `${resource.resource_name} set to ${nextStatus === 'under_maintenance' ? 'Maintenance' : nextStatus === 'retired' ? 'Retired' : 'Available'}.`);
       logActivity('ok', 'Resource status changed', `${resource.resource_name} → ${nextStatus}`);
       await refreshResources(search.trim());
-    } catch (error) { if (error.status !== 401) pushToast('bad', error.message); }
+    } catch (error) {
+      if (error.status !== 401) pushToast('bad', error.message);
+    } finally {
+      setStatusBusyId(null);
+    }
   }
 
   async function decideBooking(booking, decision, reason = '') {
+    if (!booking?.booking_id || decisionInFlightRef.current === booking.booking_id) return false;
     const trimmedReason = typeof reason === 'string' ? reason.trim() : '';
     if (decision === 'rejected' && !trimmedReason) {
       pushToast('bad', 'Please provide a reason for rejection.');
       return false;
     }
+    decisionInFlightRef.current = booking.booking_id;
     setDecisionBusy(booking.booking_id);
     try {
       await request(`/bookings/${booking.booking_id}/decision`, {
@@ -458,11 +506,15 @@ function App() {
         refreshResources(search.trim())
       ]);
       setBookings(Array.isArray(refreshedBookings) ? refreshedBookings : []);
+      setBookingsVersion((v) => v + 1);
       return true;
     } catch (error) {
       if (error.status !== 401) pushToast('bad', error.message);
       return false;
-    } finally { setDecisionBusy(null); }
+    } finally {
+      decisionInFlightRef.current = null;
+      setDecisionBusy(null);
+    }
   }
 
   async function refreshBookings() {
@@ -618,9 +670,9 @@ function App() {
           </section>}
 
           <div className="toast-region" aria-live="polite">{toasts.map((toast) => <div key={toast.id} className={`toast ${toast.type}`} role={toast.type === 'bad' ? 'alert' : 'status'}><p>{toast.text}</p><button type="button" onClick={() => dismissToast(toast.id)} aria-label="Dismiss notification">×</button></div>)}</div>
-          {view === 'resources' && <ResourceInventory resources={visibleResources} categories={categories} search={search} setSearch={setSearch} onSearch={() => refreshResources(search.trim())} onReset={() => { setSearch(''); setCategory(''); setAvailability(''); refreshResources(''); }} category={category} setCategory={setCategory} availability={availability} setAvailability={setAvailability} error={resourceError} status={status} onRefresh={() => refreshResources('')} onPick={(id) => { setSelectedResource(String(id)); setBookingError(''); setBookingSubmitNotice(null); setView('request'); }} selectedId={selectedResource} isAdmin={isAdmin} onStatusChange={changeResourceStatus} loading={status === 'Connecting'} maxHours={maxHours} autoApprove={autoApprove} />}
+          {view === 'resources' && <ResourceInventory resources={visibleResources} categories={categories} search={search} setSearch={setSearch} onSearch={() => refreshResources(search.trim())} onReset={() => { setSearch(''); setCategory(''); setAvailability(''); refreshResources(''); }} category={category} setCategory={setCategory} availability={availability} setAvailability={setAvailability} error={resourceError} status={status} onRefresh={() => refreshResources('')} onPick={(id) => { setSelectedResource(String(id)); setBookingError(''); setBookingSubmitNotice(null); setView('request'); }} selectedId={selectedResource} isAdmin={isAdmin} onStatusChange={changeResourceStatus} statusBusyId={statusBusyId} loading={status === 'Connecting'} maxHours={maxHours} autoApprove={autoApprove} />}
 
-          {view === 'request' && <BookingForm user={user} roleName={roleName} autoApprove={autoApprove} isReviewer={isAdmin || isFaculty} resources={resourceList} selectedResource={selectedResource} setSelectedResource={(value) => { setBookingSubmitNotice(null); setSelectedResource(value); }} startTime={startTime} setStartTime={(value) => { setBookingSubmitNotice(null); setStartTime(value); }} endTime={endTime} setEndTime={(value) => { setBookingSubmitNotice(null); setEndTime(value); }} purpose={purpose} setPurpose={setPurpose} busy={bookingBusy} onSubmit={submitBooking} request={request} version={bookings.length} submitNotice={bookingSubmitNotice} onCancel={() => { setBookingSubmitNotice(null); setView('resources'); }} onGoToApprovals={() => { setBookingSubmitNotice(null); if (isAdmin) { setFilter('pending'); setView('bookings'); } else if (isFaculty) { setView('approvals'); } }} />}
+          {view === 'request' && <BookingForm user={user} roleName={roleName} autoApprove={autoApprove} isReviewer={isAdmin || isFaculty} resources={resourceList} selectedResource={selectedResource} setSelectedResource={(value) => { setBookingSubmitNotice(null); setSelectedResource(value); }} startTime={startTime} setStartTime={(value) => { setBookingSubmitNotice(null); setStartTime(value); }} endTime={endTime} setEndTime={(value) => { setBookingSubmitNotice(null); setEndTime(value); }} purpose={purpose} setPurpose={setPurpose} busy={bookingBusy} onSubmit={submitBooking} request={request} version={bookingsVersion} submitNotice={bookingSubmitNotice} onCancel={() => { setBookingSubmitNotice(null); setView('resources'); }} onGoToApprovals={() => { setBookingSubmitNotice(null); if (isAdmin) { setFilter('pending'); setView('bookings'); } else if (isFaculty) { setView('approvals'); } }} />}
 
           {view === 'bookings' && <BookingsPanel mode={isAdmin ? 'admin' : 'mine'} isAdmin={isAdmin} canReview={isAdmin} currentUserId={user.user_id} bookings={visibleBookings} allBookings={isAdmin ? bookings : myBookings} loading={bookingsLoading} filter={filter} setFilter={setFilter} onRefresh={refreshBookings} onCancel={cancelBooking} onDecision={decideBooking} onRequestReject={setRejectTarget} decisionBusy={decisionBusy} error={bookingError} maxHours={maxHours} />}
           {view === 'approvals' && isFaculty && <BookingsPanel mode="faculty-approvals" isAdmin={false} canReview={true} currentUserId={user.user_id} bookings={studentPendingBookings} allBookings={studentPendingBookings} loading={bookingsLoading} filter="pending" setFilter={setFilter} onRefresh={refreshBookings} onCancel={cancelBooking} onDecision={decideBooking} onRequestReject={setRejectTarget} decisionBusy={decisionBusy} error={bookingError} maxHours={maxHours} />}
@@ -779,7 +831,7 @@ function formatHHMM(value) {
   return match ? `${match[1]}:${match[2]}` : str;
 }
 
-function ResourceInventory({ onStatusChange, loading, resources, categories, search, setSearch, onSearch, onReset, category, setCategory, availability, setAvailability, error, status, onRefresh, onPick, selectedId, isAdmin, maxHours, autoApprove }) {
+function ResourceInventory({ onStatusChange, statusBusyId, loading, resources, categories, search, setSearch, onSearch, onReset, category, setCategory, availability, setAvailability, error, status, onRefresh, onPick, selectedId, isAdmin, maxHours, autoApprove }) {
   const [openPopoverId, setOpenPopoverId] = useState(null);
 
   useEffect(() => {
@@ -813,7 +865,7 @@ function ResourceInventory({ onStatusChange, loading, resources, categories, sea
     <section className="list-section" aria-labelledby="resourcesTitle">
       <div className="list-head">
         <div><h2 id="resourcesTitle">{isAdmin ? 'Resource inventory' : <>Available resources <span className="resources-category-label">({category || 'All categories'})</span></>}</h2><p>{isAdmin ? 'Update the status of campus spaces and equipment.' : 'Browse campus spaces and shared equipment.'}</p></div>
-        <div className="list-head-meta"><span className="result-count">Showing {resources.length}</span><button type="button" className="btn btn-ghost btn-sm" onClick={onRefresh}>Refresh</button></div>
+        <div className="list-head-meta"><span className="result-count">Showing {resources.length}</span><button type="button" className="btn btn-ghost btn-sm" disabled={loading} onClick={onRefresh}>Refresh</button></div>
       </div>
       {error && <div className="alert bad" role="alert">{error}</div>}
       {resources.length ? <div className="card-list">
@@ -842,7 +894,7 @@ function ResourceInventory({ onStatusChange, loading, resources, categories, sea
                         <div className="booked-popover-title">Approved today</div>
                         <ul className="booked-popover-list">
                           {todaySlots.map((slot, idx) => (
-                            <li key={idx}>{slot.start_hhmm || formatHHMM(slot.start_time)}–{slot.end_hhmm || formatHHMM(slot.end_time)}</li>
+                            <li key={`${slot.start_time || ''}-${slot.end_time || ''}-${idx}`}>{slot.start_hhmm || formatHHMM(slot.start_time)}–{slot.end_hhmm || formatHHMM(slot.end_time)}</li>
                           ))}
                         </ul>
                       </div>
@@ -852,7 +904,7 @@ function ResourceInventory({ onStatusChange, loading, resources, categories, sea
               </div>
               <ResourceBadge resource={resource} />
               {isAdmin ? (
-                <select className="status-select" aria-label={`Set status for ${resource.resource_name}`} value={['under_maintenance', 'retired'].includes(resource.status) ? resource.status : 'available'} onChange={(event) => onStatusChange(resource, event.target.value)}>
+                <select className="status-select" aria-label={`Set status for ${resource.resource_name}`} disabled={statusBusyId === resource.resource_id} value={['under_maintenance', 'retired'].includes(resource.status) ? resource.status : 'available'} onChange={(event) => onStatusChange(resource, event.target.value)}>
                   <option value="available">Available</option><option value="under_maintenance">Maintenance</option><option value="retired">Retired</option>
                 </select>
               ) : (
@@ -917,7 +969,7 @@ function BookingForm({ user, roleName, autoApprove, isReviewer, resources, selec
   }, []);
 
   useEffect(() => {
-    if (!selectedResource || !date) { setSlots([]); setSlotsError(''); return undefined; }
+    if (!selectedResource || !/^\d{4}-\d{2}-\d{2}$/.test(date)) { setSlots([]); setSlotsError(''); return undefined; }
     let cancelled = false;
     setSlotsLoading(true);
     setSlotsError('');
@@ -945,15 +997,17 @@ function BookingForm({ user, roleName, autoApprove, isReviewer, resources, selec
     : 0;
   const exceedsMaxHours = durationHours > maxBookingHours;
 
+  const resourceUnavailable = Boolean(resource && !isBookable(resource));
   const errors = {};
   if (!selectedResource) errors.resource = 'Select a resource to book.';
+  else if (resourceUnavailable) errors.resource = 'This resource is currently unavailable for booking.';
   if (!startTime) errors.start = 'Choose a start time.';
   else if (startInPast) errors.start = 'Cannot book a time slot in the past. Please choose a current or future start time.';
   if (!endTime) errors.end = 'Choose an end time.';
   else if (startTime && new Date(endTime) <= new Date(startTime)) errors.end = 'End time must be after Start time.';
   else if (endInPast) errors.end = 'End time must be in the future.';
   if (exceedsMaxHours) errors.duration = `Exceeds your role's maximum booking duration of ${maxBookingHours} hours.`;
-  const showResourceError = submitted && errors.resource;
+  const showResourceError = (submitted || resourceUnavailable) && errors.resource;
   const showStartError = (submitted || startInPast) && errors.start;
   const showEndError = errors.end && (submitted || startTime || endInPast);
   const overlaps = startTime && endTime && !errors.end && slots.some((slot) => new Date(String(slot.start_time).replace(' ', 'T')) < new Date(endTime) && new Date(String(slot.end_time).replace(' ', 'T')) > new Date(startTime));
@@ -1012,7 +1066,7 @@ function BookingForm({ user, roleName, autoApprove, isReviewer, resources, selec
             </div>
           )}
           <div className="form-actions">
-            <button className="btn btn-primary" type="submit" disabled={busy || startInPast || exceedsMaxHours}>{busy ? 'Submitting…' : 'Submit request'}</button>
+            <button className="btn btn-primary" type="submit" disabled={busy || startInPast || endInPast || exceedsMaxHours || resourceUnavailable}>{busy ? 'Submitting…' : 'Submit request'}</button>
             <button className="btn btn-plain" type="button" onClick={onCancel}>Cancel</button>
           </div>
         </form>
@@ -1032,7 +1086,7 @@ function BookingForm({ user, roleName, autoApprove, isReviewer, resources, selec
             <h3 className="sub-title">Booked slots on {selectedDay}</h3>
             {slotsLoading ? <p className="loading-line"><span className="spinner" aria-hidden="true" /> Loading slots…</p>
               : slotsError ? <p className="field-error">{slotsError}</p>
-              : slots.length ? <ul className="slot-list">{slots.map((slot, index) => <li key={index}><span>{clockTime(slot.start_time)} – {clockTime(slot.end_time)}</span><span className="badge ok">Approved</span></li>)}</ul>
+              : slots.length ? <ul className="slot-list">{slots.map((slot, index) => <li key={`${slot.start_time || ''}-${slot.end_time || ''}-${index}`}><span>{clockTime(slot.start_time)} – {clockTime(slot.end_time)}</span><span className="badge ok">Approved</span></li>)}</ul>
               : <div className="empty-state compact"><span>No approved bookings on this date</span></div>}
           </>}
         </aside>
@@ -1077,7 +1131,7 @@ const isSelfApproved = (booking) => {
   return Boolean(deciderName && requesterName && deciderName === requesterName && (!deciderRole || !requesterRole || deciderRole === requesterRole));
 };
 
-function MyBookingsList({ bookings, loading, emptyText, onCancel }) {
+function MyBookingsList({ bookings, loading, emptyText, onCancel, decisionBusy }) {
   if (loading) return <div className="empty-card"><span className="loading-line"><span className="spinner" aria-hidden="true" /> Loading bookings…</span></div>;
   if (!bookings.length) return <div className="empty-card">{emptyText}</div>;
   return <div className="mb-table" role="table" aria-label="My bookings">
@@ -1087,17 +1141,18 @@ function MyBookingsList({ bookings, loading, emptyText, onCancel }) {
       const slot = slotParts(booking.start_time, booking.end_time);
       const upcoming = new Date(String(booking.end_time || '').replace(' ', 'T')).getTime() > Date.now();
       const cancellable = state === 'pending' || (['confirmed', 'approved'].includes(state) && upcoming);
+      const busy = decisionBusy === booking.booking_id;
       const approver = booking.decided_by_name || booking.approved_by_name || booking.approver_name;
       const approverLabel = approver && booking.decided_by_role ? `${approver} (${roleLabels[booking.decided_by_role] || booking.decided_by_role})` : approver;
       const remark = state === 'rejected'
         ? <span className="mb-remark rejected">{booking.rejection_reason || 'No reason provided'}</span>
-        : <span className="mb-remark">{state === 'pending' ? 'Awaiting review' : isApprovedState(state) ? (isSelfApproved(booking) ? 'Auto-approved' : (approverLabel ? `Approved by ${approverLabel}` : 'Confirmed')) : state === 'cancelled' ? 'Cancelled by user' : '—'}</span>;
+        : <span className="mb-remark">{state === 'pending' ? 'Awaiting review' : isApprovedState(state) ? (isSelfApproved(booking) ? 'Auto-approved' : (approverLabel ? `Approved by ${approverLabel}` : 'Confirmed')) : state === 'cancelled' ? (booking.cancelled_by_role === 'admin' ? 'Cancelled by Admin' : 'Cancelled by user') : '—'}</span>;
       return <div key={booking.booking_id} className="mb-row" role="row">
         <div role="cell"><div className="mb-main">{booking.resource_name || 'Resource unavailable'}</div><div className="mb-sub">#{booking.booking_id}{booking.resource_code ? ` · ${booking.resource_code}` : ''}</div></div>
         <div role="cell"><div className="mb-main mb-date">{slot.day}</div>{slot.time && <div className="mb-sub">{slot.time}</div>}</div>
         <div role="cell"><StatusBadge status={booking.status} /></div>
         <div role="cell">{remark}</div>
-        <div role="cell" className="mb-action">{cancellable ? <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => onCancel(booking)}>Cancel</button> : <span className="mb-sub">—</span>}</div>
+        <div role="cell" className="mb-action">{cancellable ? <button type="button" className="btn btn-danger-outline btn-sm" disabled={busy} onClick={() => onCancel(booking)}>{busy ? 'Cancelling…' : 'Cancel'}</button> : <span className="mb-sub">—</span>}</div>
       </div>;
     })}
   </div>;
@@ -1126,7 +1181,7 @@ function AdminBookingsTable({ bookings, loading, emptyText, onCancel, onDecision
         <button type="button" className="btn btn-approve btn-sm" disabled={busy} onClick={() => onDecision(booking, 'approved')}>Approve</button>
         <button type="button" className="btn btn-danger-outline btn-sm" disabled={busy} onClick={() => onRequestReject(booking)}>Reject</button>
       </div>;
-      else if (isApprovedState(state)) actions = <button type="button" className="btn btn-danger-outline btn-sm" disabled={busy} onClick={() => onCancel(booking)}>Cancel</button>;
+      else if (isApprovedState(state)) actions = <button type="button" className="btn btn-danger-outline btn-sm" disabled={busy} onClick={() => onCancel(booking)}>{busy ? 'Cancelling…' : 'Cancel'}</button>;
       return <div key={booking.booking_id} className="mb-row" role="row">
         <div role="cell"><div className="mb-main">{booking.resource_name || 'Resource unavailable'}</div><div className="mb-sub">#{booking.booking_id}{booking.resource_code ? ` · ${booking.resource_code}` : ''}</div></div>
         <div role="cell"><div className="mb-main mb-date">{slot.day}</div>{slot.time && <div className="mb-sub">{slot.time}</div>}</div>
@@ -1214,7 +1269,7 @@ function BookingsPanel({ mode = 'mine', isAdmin, canReview, currentUserId, booki
       ? 'Pending student booking requests awaiting your decision.'
       : 'Your requests and their current status.';
   return <section className="card panel-card" id="bookingsPanel">
-    <div className="panel-head"><div><h2>{title}<button type="button" className="icon-btn" onClick={onRefresh} aria-label="Refresh bookings" title="Refresh"><Icon name="refresh" /></button></h2><p>{subtitle}</p></div></div>
+    <div className="panel-head"><div><h2>{title}<button type="button" className="icon-btn" disabled={loading} onClick={onRefresh} aria-label="Refresh bookings" title="Refresh"><Icon name="refresh" /></button></h2><p>{subtitle}</p></div></div>
     <div className="panel-body">
       {error && <div className="alert bad" role="alert">{error}</div>}
       {mode === 'admin' && <div className="admin-role-filter">
@@ -1224,7 +1279,7 @@ function BookingsPanel({ mode = 'mine', isAdmin, canReview, currentUserId, booki
       {mode === 'admin' && <div className="tabs-status" role="group" aria-label="Filter bookings by status"><span className="tabs-status-label">Status:</span>{statusTabs.map(([key, label]) => <button type="button" key={key} className="status-chip" aria-pressed={adminStatus === key} onClick={() => setFilter(key)}>{label} <span className="count-pill">{scopedCounts[key]}</span></button>)}</div>}
       {mode !== 'admin' && showTabs && <div className="tabs" role="group" aria-label="Filter bookings by status">{tabs.map(([key, label]) => <button type="button" key={key} className="tab" aria-pressed={filter === key} onClick={() => setFilter(key)}>{label} <span className="count-pill">{counts[key]}</span></button>)}</div>}
       {showReviewerCols && counts.pending > 0 && <div className={`queue-banner${isFacultyApprovals ? ' queue-banner-compact' : ''}`}><strong>{counts.pending} {counts.pending === 1 ? 'request is' : 'requests are'} waiting for your decision.</strong></div>}
-      {mode === 'mine' ? <MyBookingsList bookings={bookings} loading={loading} onCancel={onCancel} emptyText={allBookings.length ? 'No bookings match this filter.' : 'You have not booked anything yet. Browse resources to get started.'} /> : mode === 'admin' ? <AdminBookingsTable bookings={adminRows} loading={loading} emptyText={allBookings.length ? 'No bookings match this filter.' : 'No bookings yet.'} onCancel={onCancel} onDecision={onDecision} onRequestReject={onRequestReject} decisionBusy={decisionBusy} /> : <StudentApprovalsTable bookings={bookings} loading={loading} emptyText="No pending student requests." canReview={canReview} onDecision={onDecision} onRequestReject={onRequestReject} decisionBusy={decisionBusy} />}
+      {mode === 'mine' ? <MyBookingsList bookings={bookings} loading={loading} onCancel={onCancel} decisionBusy={decisionBusy} emptyText={allBookings.length ? 'No bookings match this filter.' : 'You have not booked anything yet. Browse resources to get started.'} /> : mode === 'admin' ? <AdminBookingsTable bookings={adminRows} loading={loading} emptyText={allBookings.length ? 'No bookings match this filter.' : 'No bookings yet.'} onCancel={onCancel} onDecision={onDecision} onRequestReject={onRequestReject} decisionBusy={decisionBusy} /> : <StudentApprovalsTable bookings={bookings} loading={loading} emptyText="No pending student requests." canReview={canReview} onDecision={onDecision} onRequestReject={onRequestReject} decisionBusy={decisionBusy} />}
       {!loading && allBookings.length > 0 && <div className="list-foot">Showing {mode === 'admin' ? adminRows.length : bookings.length} of {allBookings.length} {allBookings.length === 1 ? 'request' : 'requests'}</div>}
     </div>
     {mode === 'mine' && <div className="limit-note">Your booking limit: {maxHours} hours per request.</div>}
@@ -1232,10 +1287,10 @@ function BookingsPanel({ mode = 'mine', isAdmin, canReview, currentUserId, booki
 }
 
 function MaintenancePanel({ reports, loading, error, onRefresh }) {
-  return <section className="panel"><div className="panel-head"><div><h2>Maintenance reports</h2><p>Inspection and repair records for campus equipment.</p></div><button className="btn btn-ghost btn-xs" type="button" onClick={onRefresh}>Refresh</button></div><div className="panel-body">
+  return <section className="panel"><div className="panel-head"><div><h2>Maintenance reports</h2><p>Inspection and repair records for campus equipment.</p></div><button className="btn btn-ghost btn-xs" type="button" disabled={loading} onClick={onRefresh}>Refresh</button></div><div className="panel-body">
     {error && <div className="alert warn">Maintenance reports are unavailable: {error}</div>}
     <div className="table-wrap"><table className="stack" aria-label="Maintenance reports"><thead><tr><th>Report</th><th>Equipment</th><th>Issue</th><th>Severity</th><th>Status</th><th>Inspected</th><th>Technician</th></tr></thead><tbody>
-      {loading ? <tr><td className="state-cell" colSpan="7">Loading maintenance reports…</td></tr> : reports.length ? reports.map((report) => <tr key={report.report_id}><td data-label="Report"><span className="id-cell">{report.report_id}</span></td><td data-label="Equipment"><div className="res-name">{report.resource_name || report.equipment_name}</div><span className="code-tag">{report.resource_code}</span></td><td data-label="Issue">{report.issue_summary || '—'}</td><td data-label="Severity"><span className={`badge ${['high', 'critical'].includes(String(report.severity).toLowerCase()) ? 'bad' : String(report.severity).toLowerCase() === 'medium' ? 'warn' : 'neutral'}`}>{report.severity || 'Unspecified'}</span></td><td data-label="Status"><span className="badge neutral">{report.status || 'Unknown'}</span></td><td data-label="Inspected">{report.inspection_date ? dateTime(report.inspection_date) : '—'}</td><td data-label="Technician">{typeof report.technician === 'string' ? report.technician : report.technician?.name || '—'}</td></tr>) : <tr><td className="state-cell" colSpan="7">{error ? 'Reports could not be loaded.' : 'No maintenance reports found.'}</td></tr>}
+      {loading ? <tr><td className="state-cell" colSpan="7">Loading maintenance reports…</td></tr> : reports.length ? reports.map((report) => <tr key={report.report_id || report._id}><td data-label="Report"><span className="id-cell">{report.report_id}</span></td><td data-label="Equipment"><div className="res-name">{report.resource_name}</div><span className="code-tag">{report.resource_code}</span></td><td data-label="Issue">{report.issue_summary || '—'}</td><td data-label="Severity"><span className={`badge ${['high', 'critical'].includes(String(report.severity).toLowerCase()) ? 'bad' : String(report.severity).toLowerCase() === 'medium' ? 'warn' : 'neutral'}`}>{report.severity || 'Unspecified'}</span></td><td data-label="Status"><span className="badge neutral">{String(report.status || 'Unknown').replaceAll('_', ' ')}</span></td><td data-label="Inspected">{report.inspection_date ? dateTime(report.inspection_date) : '—'}</td><td data-label="Technician">{typeof report.technician === 'string' ? report.technician : report.technician?.name || '—'}</td></tr>) : <tr><td className="state-cell" colSpan="7">{error ? 'Reports could not be loaded.' : 'No maintenance reports found.'}</td></tr>}
     </tbody></table></div>
   </div></section>;
 }
