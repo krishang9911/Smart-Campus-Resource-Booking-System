@@ -47,11 +47,21 @@ function verifyPassword(password, storedHash) {
   return storedHash.startsWith('$2') && password === 'password';
 }
 
-function isAdminRole(roleName) {
-  return ['admin', 'staff'].includes(String(roleName || '').trim().toLowerCase());
+function normalizeRole(roleName) {
+  return String(roleName || '').trim().toLowerCase();
 }
 
-app.post('/api/signup', async (req, res) => {
+function isAdminRole(roleName) {
+  return normalizeRole(roleName) === 'admin';
+}
+
+function isFacultyRole(roleName) {
+  return normalizeRole(roleName) === 'faculty';
+}
+
+const ALLOWED_ROLES = new Set(['student', 'faculty', 'admin']);
+
+async function handleRegister(req, res) {
   const body = req.body;
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return res.status(400).json({ error: 'A JSON object is required.' });
@@ -60,6 +70,7 @@ app.post('/api/signup', async (req, res) => {
   const lastName = typeof body.last_name === 'string' ? body.last_name.trim() : '';
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
   const password = typeof body.password === 'string' ? body.password : '';
+  const role = typeof body.role === 'string' ? body.role.trim().toLowerCase() : '';
   const missingFields = [
     !firstName && 'first_name',
     !lastName && 'last_name',
@@ -72,38 +83,49 @@ app.post('/api/signup', async (req, res) => {
       missing_fields: missingFields
     });
   }
-  if (firstName.length > 50 || lastName.length > 50) return res.status(400).json({ error: 'Names must be 50 characters or fewer.' });
-  if (email.length > 150 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return res.status(400).json({ error: 'Enter a valid email address.' });
+  if (!ALLOWED_ROLES.has(role)) {
+    return res.status(400).json({ error: 'Invalid role. Must be student, faculty, or admin.' });
   }
-  if (password.length < 8 || password.length > 128) return res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+  if (firstName.length > 50 || lastName.length > 50) return res.status(400).json({ error: 'Names must be 50 characters or fewer.' });
+  if (email.length > 150 || !/^[^\s@]+@university\.edu\.in$/i.test(email)) {
+    return res.status(400).json({ error: 'Use a valid @university.edu.in email for the selected role.' });
+  }
+  if (password.length < 8 || password.length > 128) {
+    return res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+  }
   try {
-    const isAdminSignup = email === 'admin@gmail.com'
-      || (firstName.toLowerCase() === 'admin' && lastName.toLowerCase() === 'staff');
     const [[existing], [roles]] = await Promise.all([
       pool.execute('SELECT user_id FROM `USER` WHERE email = ? LIMIT 1', [email]),
-      isAdminSignup
-        ? pool.execute("SELECT role_id, role_name FROM ROLE WHERE LOWER(role_name) IN ('admin', 'staff') ORDER BY FIELD(LOWER(role_name), 'admin', 'staff') LIMIT 1")
-        : pool.execute("SELECT role_id, role_name FROM ROLE WHERE LOWER(role_name) = 'student' LIMIT 1")
+      pool.execute('SELECT role_id, role_name FROM ROLE WHERE LOWER(role_name) = ? LIMIT 1', [role])
     ]);
     if (existing.length) return res.status(409).json({ error: 'An account with this email already exists.' });
     if (!roles.length) {
-      const requiredRole = isAdminSignup ? 'Admin or Staff' : 'Student';
-      console.error(`Unable to register user: ${requiredRole} role is missing from ROLE.`);
-      return res.status(500).json({ error: `${requiredRole} role is not configured. Please contact an administrator.` });
+      console.error(`Unable to register user: ${role} role is missing from ROLE.`);
+      return res.status(500).json({ error: 'Selected role is not configured. Please contact an administrator.' });
     }
 
     await pool.execute(
       'INSERT INTO `USER` (first_name, last_name, email, password_hash, role_id, department_id, is_active) VALUES (?, ?, ?, ?, ?, NULL, 1)',
       [firstName, lastName, email, hashPassword(password), roles[0].role_id]
     );
-    return res.status(201).json({ message: 'User registered successfully' });
+    return res.status(201).json({ message: 'User registered successfully', role });
   } catch (error) {
     if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'An account with this email already exists.' });
-    console.error('Failed to register user:', { code: error.code, sqlMessage: error.sqlMessage });
-    return res.status(500).json({ error: 'Unable to register account.' });
+    console.error('Failed to register user:', {
+      code: error.code,
+      errno: error.errno,
+      sqlMessage: error.sqlMessage,
+      message: error.message
+    });
+    if (error.code === 'ECONNREFUSED' || error.code === 'PROTOCOL_CONNECTION_LOST') {
+      return res.status(500).json({ error: 'Database is currently unavailable. Please try again shortly.' });
+    }
+    return res.status(500).json({ error: 'Unable to register account due to a server error.' });
   }
-});
+}
+
+app.post('/api/auth/register', handleRegister);
+app.post('/api/signup', handleRegister);
 
 app.post('/api/login', async (req, res) => {
   const body = req.body;
@@ -112,58 +134,30 @@ app.post('/api/login', async (req, res) => {
   }
   try {
     const email = body.email.trim().toLowerCase();
+    const selectedRole = typeof body.role === 'string' ? body.role.trim().toLowerCase() : '';
     const loginSql = `
       SELECT u.user_id, u.first_name, u.last_name, CONCAT_WS(' ', u.first_name, u.last_name) AS full_name,
-             u.email, u.password_hash, r.role_name
+             u.email, u.password_hash, r.role_id, r.role_name, r.requires_approval, r.max_booking_hours
       FROM \`USER\` AS u JOIN ROLE AS r ON r.role_id = u.role_id
       WHERE u.is_active = TRUE AND u.email = ?
       LIMIT 1
     `;
-    let [users] = await pool.execute(loginSql, [email]);
+    const [users] = await pool.execute(loginSql, [email]);
 
-    if (!users.length && email === 'admin@gmail.com' && body.password === '12345678') {
-      const [adminRoles] = await pool.execute(
-        "SELECT role_id, role_name FROM ROLE WHERE LOWER(role_name) IN ('admin', 'staff') ORDER BY FIELD(LOWER(role_name), 'admin', 'staff') LIMIT 1"
-      );
-      if (!adminRoles.length) {
-        return res.status(500).json({ error: 'Admin role is not configured.' });
-      }
-      try {
-        await pool.execute(
-          'INSERT INTO `USER` (first_name, last_name, email, password_hash, role_id, department_id, is_active) VALUES (?, ?, ?, ?, ?, NULL, 1)',
-          ['Admin', 'Starks', 'admin@gmail.com', hashPassword('12345678'), adminRoles[0].role_id]
-        );
-      } catch (insertError) {
-        if (insertError.code !== 'ER_DUP_ENTRY') throw insertError;
-      }
-      [users] = await pool.execute(loginSql, [email]);
+    if (!users.length) {
+      return res.status(401).json({ error: 'User not registered. Please sign up first.' });
     }
-
-    // This one-time promotion is limited to the explicitly requested local demo account.
-    // It requires the exact demo credentials and matching Admin Staff/Starks identity, so an
-    // existing Student role is corrected without allowing normal users to choose a role.
-    if (
-      users.length
-      && email === 'admin@gmail.com'
-      && body.password === '12345678'
-      && String(users[0].first_name).trim().toLowerCase() === 'admin'
-      && ['staff', 'starks'].includes(String(users[0].last_name).trim().toLowerCase())
-      && !isAdminRole(users[0].role_name)
-      && verifyPassword(body.password, users[0].password_hash)
-    ) {
-      const [adminRoles] = await pool.execute(
-        "SELECT role_id FROM ROLE WHERE LOWER(role_name) IN ('admin', 'staff') ORDER BY FIELD(LOWER(role_name), 'admin', 'staff') LIMIT 1"
-      );
-      if (!adminRoles.length) return res.status(500).json({ error: 'Admin role is not configured.' });
-      await pool.execute('UPDATE `USER` SET role_id = ? WHERE user_id = ?', [adminRoles[0].role_id, users[0].user_id]);
-      [users] = await pool.execute(loginSql, [email]);
+    if (!verifyPassword(body.password, users[0].password_hash)) {
+      return res.status(401).json({ error: 'Incorrect password.' });
     }
-
-    if (!users.length || !verifyPassword(body.password, users[0].password_hash)) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
+    const actualRole = normalizeRole(users[0].role_name);
+    if (selectedRole && actualRole !== selectedRole) {
+      return res.status(403).json({ error: `This account is registered as ${actualRole}, not ${selectedRole}.` });
     }
     const { password_hash, ...user } = users[0];
-    user.is_admin = isAdminRole(user.role_name);
+    user.role_name = actualRole;
+    user.requires_approval = Boolean(users[0].requires_approval);
+    user.max_booking_hours = Number(users[0].max_booking_hours);
     const token = crypto.randomUUID();
     sessions.set(token, user);
     return res.status(200).json({ token, user });
@@ -228,9 +222,71 @@ app.get('/api/resources', async (req, res) => {
     ORDER BY r.resource_name, r.resource_id
   `;
 
+  const activeSql = `
+    SELECT
+      bi.resource_id,
+      DATE_FORMAT(bi.start_time, '%Y-%m-%d %H:%i:%s') AS start_time,
+      DATE_FORMAT(bi.end_time, '%Y-%m-%d %H:%i:%s') AS end_time,
+      DATE_FORMAT(bi.start_time, '%H:%i') AS start_hhmm,
+      DATE_FORMAT(bi.end_time, '%H:%i') AS end_hhmm,
+      (bi.start_time <= NOW() AND bi.end_time > NOW()) AS is_active_now,
+      (bi.start_time < DATE_ADD(CURDATE(), INTERVAL 1 DAY) AND bi.end_time > CURDATE()) AS is_today
+    FROM BOOKING_ITEM AS bi
+    JOIN BOOKING AS b ON b.booking_id = bi.booking_id
+    WHERE LOWER(b.status) IN ('confirmed', 'approved')
+      AND (
+        (bi.start_time <= NOW() AND bi.end_time > NOW())
+        OR (bi.start_time < DATE_ADD(CURDATE(), INTERVAL 1 DAY) AND bi.end_time > CURDATE())
+      )
+    ORDER BY bi.start_time ASC, bi.booking_item_id ASC
+  `;
+
   try {
-    const [resources] = await pool.execute(sql, values);
-    res.json(resources);
+    const [[resources], [activeItems]] = await Promise.all([
+      pool.execute(sql, values),
+      pool.query(activeSql)
+    ]);
+
+    const bookingMap = new Map();
+    for (const item of activeItems) {
+      let entry = bookingMap.get(item.resource_id);
+      if (!entry) {
+        entry = { active: null, today: [] };
+        bookingMap.set(item.resource_id, entry);
+      }
+      if (item.is_active_now && !entry.active) {
+        entry.active = item;
+      }
+      if (item.is_today) {
+        entry.today.push({
+          start_time: item.start_time,
+          end_time: item.end_time,
+          start_hhmm: item.start_hhmm,
+          end_hhmm: item.end_hhmm
+        });
+      }
+    }
+
+    const enriched = resources.map((resource) => {
+      const info = bookingMap.get(resource.resource_id) || { active: null, today: [] };
+      const baseStatus = String(resource.status || 'available').trim().toLowerCase();
+      const isCurrentlyBooked = Boolean(info.active);
+      const effectiveStatus = (isCurrentlyBooked && ['available', 'active'].includes(baseStatus))
+        ? 'in_use'
+        : baseStatus;
+
+      return {
+        ...resource,
+        is_currently_booked: isCurrentlyBooked,
+        effective_status: effectiveStatus,
+        free_at: info.active ? info.active.end_time : null,
+        free_at_time: info.active ? info.active.end_hhmm : null,
+        today_bookings: info.today,
+        today_booking_count: info.today.length
+      };
+    });
+
+    res.json(enriched);
   } catch (error) {
     console.error('Failed to fetch resources:', {
       code: error.code,
@@ -240,14 +296,71 @@ app.get('/api/resources', async (req, res) => {
   }
 });
 
+// Read-only: approved booking windows for one resource on one date.
+app.get('/api/resources/:id/bookings', async (req, res) => {
+  const resourceId = Number(req.params.id);
+  const date = req.query.date;
+  if (!Number.isSafeInteger(resourceId) || resourceId <= 0) {
+    return res.status(400).json({ error: 'Resource ID must be a positive integer.' });
+  }
+  if (!isValidDate(date)) {
+    return res.status(400).json({ error: 'date must be a valid YYYY-MM-DD value.' });
+  }
+  try {
+    const [rows] = await pool.execute(
+      `SELECT
+         DATE_FORMAT(bi.start_time, '%Y-%m-%d %H:%i:%s') AS start_time,
+         DATE_FORMAT(bi.end_time, '%Y-%m-%d %H:%i:%s') AS end_time
+       FROM BOOKING_ITEM AS bi
+       JOIN BOOKING AS b ON b.booking_id = bi.booking_id
+       WHERE bi.resource_id = ?
+         AND LOWER(b.status) IN ('confirmed', 'approved')
+         AND bi.start_time < DATE_ADD(?, INTERVAL 1 DAY)
+         AND bi.end_time > ?
+       ORDER BY bi.start_time ASC, bi.booking_item_id ASC`,
+      [resourceId, date, date]
+    );
+    return res.json(rows);
+  } catch (error) {
+    console.error('Failed to fetch resource bookings:', { code: error.code, sqlMessage: error.sqlMessage });
+    return res.status(500).json({ error: 'Unable to fetch booked slots.' });
+  }
+});
+
+// Admin-only: set a resource to available / under_maintenance / retired.
+app.patch('/api/resources/:id/status', authenticate, async (req, res) => {
+  if (!isAdminRole(req.user.role_name)) {
+    return res.status(403).json({ error: 'Only Admin can change resource status.' });
+  }
+  const resourceId = Number(req.params.id);
+  const rawStatus = typeof req.body?.status === 'string' ? req.body.status.trim().toLowerCase() : '';
+  const status = rawStatus === 'maintenance' ? 'under_maintenance' : rawStatus;
+  if (!Number.isSafeInteger(resourceId) || resourceId <= 0) {
+    return res.status(400).json({ error: 'Resource ID must be a positive integer.' });
+  }
+  if (!['available', 'under_maintenance', 'retired'].includes(status)) {
+    return res.status(400).json({ error: "status must be 'available', 'maintenance' ('under_maintenance'), or 'retired'." });
+  }
+  try {
+    const [result] = await pool.execute('UPDATE RESOURCE SET status = ? WHERE resource_id = ?', [status, resourceId]);
+    if (!result.affectedRows) return res.status(404).json({ error: 'Resource not found.' });
+    return res.json({ message: 'Resource status updated.', resource_id: resourceId, status });
+  } catch (error) {
+    console.error('Failed to update resource status:', { code: error.code, sqlMessage: error.sqlMessage });
+    return res.status(500).json({ error: 'Unable to update resource status.' });
+  }
+});
+
 app.get('/api/bookings', authenticate, async (req, res) => {
-  const isAdmin = req.user.is_admin === true;
+  const isAdmin = isAdminRole(req.user.role_name);
+  const isFaculty = isFacultyRole(req.user.role_name);
   const sql = `
     SELECT
       b.booking_id,
       b.user_id,
       CONCAT(u.first_name, ' ', u.last_name) AS booked_by,
       u.email AS user_email,
+      LOWER(ur.role_name) AS requester_role,
       bi.resource_id,
       r.resource_name,
       r.resource_code,
@@ -256,12 +369,25 @@ app.get('/api/bookings', authenticate, async (req, res) => {
       DATE_FORMAT(b.end_time, '%Y-%m-%d %H:%i:%s') AS end_time,
       b.purpose,
       b.status,
-      CONCAT(u.first_name, ' ', u.last_name) AS full_name
+      b.rejection_reason,
+      CONCAT(u.first_name, ' ', u.last_name) AS full_name,
+      CONCAT(du.first_name, ' ', du.last_name) AS decided_by_name,
+      LOWER(dr.role_name) AS decided_by_role,
+      LOWER(cr.role_name) AS cancelled_by_role
     FROM BOOKING AS b
     JOIN \`USER\` AS u ON u.user_id = b.user_id
+    JOIN ROLE AS ur ON ur.role_id = u.role_id
+    LEFT JOIN APPROVAL AS ap ON ap.booking_id = b.booking_id AND ap.decision IN ('approved', 'rejected')
+    LEFT JOIN \`USER\` AS du ON du.user_id = ap.approver_id
+    LEFT JOIN ROLE AS dr ON dr.role_id = du.role_id
+    LEFT JOIN CANCELLATION AS cn ON cn.booking_id = b.booking_id
+    LEFT JOIN \`USER\` AS cu ON cu.user_id = cn.cancelled_by
+    LEFT JOIN ROLE AS cr ON cr.role_id = cu.role_id
     LEFT JOIN BOOKING_ITEM AS bi ON bi.booking_id = b.booking_id
     LEFT JOIN RESOURCE AS r ON r.resource_id = bi.resource_id
-    ${isAdmin ? '' : 'WHERE b.user_id = ?'}
+    ${isAdmin ? '' : isFaculty
+      ? "WHERE b.user_id = ? OR (LOWER(b.status) = 'pending' AND LOWER(ur.role_name) = 'student')"
+      : 'WHERE b.user_id = ?'}
     ORDER BY CASE WHEN LOWER(b.status) = 'pending' THEN 0 ELSE 1 END, b.booking_id DESC
   `;
 
@@ -278,8 +404,10 @@ app.get('/api/bookings', authenticate, async (req, res) => {
 });
 
 app.patch('/api/bookings/:id/decision', authenticate, async (req, res) => {
-  if (req.user.is_admin !== true) {
-    return res.status(403).json({ error: 'Only Admin Staff can approve or reject bookings.' });
+  const isAdmin = isAdminRole(req.user.role_name);
+  const isFaculty = isFacultyRole(req.user.role_name);
+  if (!isAdmin && !isFaculty) {
+    return res.status(403).json({ error: 'Only Faculty or Admin can approve or reject bookings.' });
   }
 
   const bookingId = Number(req.params.id);
@@ -290,32 +418,211 @@ app.patch('/api/bookings/:id/decision', authenticate, async (req, res) => {
   if (!['approved', 'rejected'].includes(decision)) {
     return res.status(400).json({ error: "decision must be 'approved' or 'rejected'." });
   }
-  const remarks = req.body?.remarks == null ? null : req.body.remarks;
+
+  let rejectionReason = null;
+  if (decision === 'rejected') {
+    const rawReason = req.body?.reason ?? req.body?.remarks;
+    if (typeof rawReason !== 'string' || !rawReason.trim()) {
+      return res.status(400).json({ error: 'Please provide a reason for rejection.' });
+    }
+    rejectionReason = rawReason.trim();
+    if (rejectionReason.length > 255) {
+      return res.status(400).json({ error: 'Rejection reason must be 255 characters or fewer.' });
+    }
+  }
+
+  const remarks = decision === 'rejected'
+    ? rejectionReason
+    : (req.body?.remarks == null ? null : req.body.remarks);
   if (remarks !== null && typeof remarks !== 'string') {
     return res.status(400).json({ error: 'remarks must be a string or null.' });
   }
 
   let connection;
+  let transactionStarted = false;
   try {
+    const [owners] = await pool.execute(
+      `SELECT b.status, r.role_name
+       FROM BOOKING AS b
+       JOIN \`USER\` AS u ON u.user_id = b.user_id
+       JOIN ROLE AS r ON r.role_id = u.role_id
+       WHERE b.booking_id = ?
+       LIMIT 1`,
+      [bookingId]
+    );
+    if (!owners.length) {
+      return res.status(404).json({ error: `Booking ID ${bookingId} does not exist.` });
+    }
+    if (isFaculty && normalizeRole(owners[0].role_name) !== 'student') {
+      return res.status(403).json({ error: 'Faculty can only review student requests.' });
+    }
+
+    const currentStatus = String(owners[0].status || '').toLowerCase();
+    if (decision === 'approved' && ['cancelled', 'rejected'].includes(currentStatus)) {
+      return res.status(400).json({ error: 'Cannot approve a cancelled or rejected booking.' });
+    }
+    if (currentStatus === 'pending' || !isAdmin) {
+      connection = await pool.getConnection();
+      await connection.query(
+        'CALL sp_approve_booking(?, ?, ?, ?, @approval_status_code, @approval_message)',
+        [bookingId, req.user.user_id, decision, remarks]
+      );
+      const [[result]] = await connection.query(
+        'SELECT @approval_status_code AS status_code, @approval_message AS message'
+      );
+      if (Number(result.status_code) !== 1) {
+        const message = result.message || 'Unable to process booking decision.';
+        if (/does not exist/i.test(message)) return res.status(404).json({ error: message });
+        return res.status(409).json({ error: message });
+      }
+      await connection.execute(
+        'UPDATE BOOKING SET rejection_reason = ? WHERE booking_id = ?',
+        [decision === 'rejected' ? rejectionReason : null, bookingId]
+      );
+      return res.status(200).json({
+        message: decision === 'approved' ? 'Booking approved successfully' : 'Booking rejected',
+        booking_id: bookingId,
+        status: decision === 'approved' ? 'confirmed' : 'rejected',
+        rejection_reason: decision === 'rejected' ? rejectionReason : null
+      });
+    }
+
+    // Admin override for non-pending bookings (e.g. confirmed -> rejected, rejected/cancelled -> confirmed).
     connection = await pool.getConnection();
-    await connection.query(
-      'CALL sp_approve_booking(?, ?, ?, ?, @approval_status_code, @approval_message)',
+    await connection.query('START TRANSACTION');
+    transactionStarted = true;
+
+    const [lockedBookings] = await connection.execute(
+      'SELECT status FROM BOOKING WHERE booking_id = ? FOR UPDATE',
+      [bookingId]
+    );
+    if (!lockedBookings.length) {
+      await connection.query('ROLLBACK');
+      transactionStarted = false;
+      return res.status(404).json({ error: `Booking ID ${bookingId} does not exist.` });
+    }
+
+    const oldStatus = String(lockedBookings[0].status || '').toLowerCase();
+    const targetStatus = decision === 'approved' ? 'confirmed' : 'rejected';
+
+    if (decision === 'approved') {
+      const [items] = await connection.execute(
+        'SELECT resource_id FROM BOOKING_ITEM WHERE booking_id = ? ORDER BY resource_id',
+        [bookingId]
+      );
+      for (const item of items) {
+        const [resources] = await connection.execute(
+          'SELECT resource_id, status FROM RESOURCE WHERE resource_id = ? FOR UPDATE',
+          [item.resource_id]
+        );
+        if (!resources.length) {
+          await connection.query('ROLLBACK');
+          transactionStarted = false;
+          return res.status(409).json({ error: 'Booking references a resource that does not exist.' });
+        }
+        if (String(resources[0].status || '').toLowerCase() !== 'available') {
+          await connection.query('ROLLBACK');
+          transactionStarted = false;
+          return res.status(409).json({ error: 'Resource is not available for booking.' });
+        }
+      }
+
+      const [[overlapRow]] = await connection.execute(
+        `SELECT COUNT(*) AS conflict_count
+         FROM BOOKING_ITEM AS target_item
+         JOIN BOOKING_ITEM AS existing_item
+           ON target_item.resource_id = existing_item.resource_id
+          AND target_item.booking_item_id <> existing_item.booking_item_id
+         JOIN BOOKING AS existing_booking
+           ON existing_item.booking_id = existing_booking.booking_id
+         WHERE target_item.booking_id = ?
+           AND existing_booking.status IN ('confirmed', 'completed')
+           AND target_item.start_time < existing_item.end_time
+           AND target_item.end_time > existing_item.start_time`,
+        [bookingId]
+      );
+      if (Number(overlapRow.conflict_count) > 0) {
+        await connection.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(409).json({
+          error: `Conflict Detected: ${overlapRow.conflict_count} overlapping confirmed reservation(s) exist for requested resource slots.`
+        });
+      }
+
+      const [[maintRow]] = await connection.execute(
+        `SELECT COUNT(*) AS conflict_count
+         FROM BOOKING_ITEM AS target_item
+         JOIN MAINTENANCE AS m ON target_item.resource_id = m.resource_id
+         WHERE target_item.booking_id = ?
+           AND m.status IN ('open', 'in_progress')
+           AND target_item.start_time < COALESCE(m.resolved_at, '2099-12-31 23:59:59')
+           AND target_item.end_time > m.reported_at`,
+        [bookingId]
+      );
+      if (Number(maintRow.conflict_count) > 0) {
+        await connection.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(409).json({
+          error: 'Conflict Detected: One or more requested resources are scheduled or undergoing maintenance.'
+        });
+      }
+    }
+
+    await connection.execute(
+      'UPDATE BOOKING SET status = ?, rejection_reason = ? WHERE booking_id = ?',
+      [targetStatus, decision === 'rejected' ? rejectionReason : null, bookingId]
+    );
+
+    await connection.execute(
+      `INSERT INTO APPROVAL (booking_id, approver_id, decision, remarks, decided_at)
+       VALUES (?, ?, ?, ?, NOW())
+       ON DUPLICATE KEY UPDATE
+         approver_id = VALUES(approver_id),
+         decision = VALUES(decision),
+         remarks = VALUES(remarks),
+         decided_at = NOW()`,
       [bookingId, req.user.user_id, decision, remarks]
     );
-    const [[result]] = await connection.query(
-      'SELECT @approval_status_code AS status_code, @approval_message AS message'
+
+    await connection.execute(
+      `INSERT INTO AUDIT_LOG
+        (booking_id, changed_by, action, old_status, new_status, change_details, changed_at)
+       VALUES (?, ?, ?, ?, ?, ?, NOW())`,
+      [
+        bookingId,
+        req.user.user_id,
+        decision === 'approved' ? 'approval_granted' : 'approval_denied',
+        oldStatus,
+        targetStatus,
+        JSON.stringify({
+          override: true,
+          approver_id: req.user.user_id,
+          decision,
+          remarks: remarks ?? 'N/A'
+        })
+      ]
     );
-    if (Number(result.status_code) !== 1) {
-      const message = result.message || 'Unable to process booking decision.';
-      if (/does not exist/i.test(message)) return res.status(404).json({ error: message });
-      return res.status(409).json({ error: message });
-    }
+
+    await connection.query('COMMIT');
+    transactionStarted = false;
+
     return res.status(200).json({
-      message: decision === 'approved' ? 'Booking approved successfully' : 'Booking rejected',
+      message: decision === 'approved' ? 'Booking overridden and approved successfully' : 'Booking overridden and rejected',
       booking_id: bookingId,
-      status: decision === 'approved' ? 'confirmed' : 'rejected'
+      status: targetStatus,
+      overridden: true
     });
   } catch (error) {
+    if (connection && transactionStarted) {
+      try {
+        await connection.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('Failed to roll back booking override:', {
+          code: rollbackError.code,
+          sqlMessage: rollbackError.sqlMessage
+        });
+      }
+    }
     console.error('Failed to process booking decision:', { code: error.code, sqlMessage: error.sqlMessage });
     return res.status(500).json({ error: error.sqlMessage || 'Unable to process booking decision.' });
   } finally {
@@ -410,16 +717,31 @@ function getProcedureResultSets(result) {
 app.post('/api/bookings', authenticate, async (req, res) => {
   const startTime = req.body && req.body.start_time;
   const endTime = req.body && req.body.end_time;
-  const startDate = new Date(startTime);
-  const endDate = new Date(endTime);
+  const normalizedStartInput = normalizeDateTime(startTime);
+  const normalizedEndInput = normalizeDateTime(endTime);
+  const startDate = normalizedStartInput ? new Date(normalizedStartInput.value.replace(' ', 'T')) : new Date(NaN);
+  const endDate = normalizedEndInput ? new Date(normalizedEndInput.value.replace(' ', 'T')) : new Date(NaN);
   if (
-    !normalizeDateTime(startTime)
-    || !normalizeDateTime(endTime)
+    !normalizedStartInput
+    || !normalizedEndInput
     || !Number.isFinite(startDate.getTime())
     || !Number.isFinite(endDate.getTime())
-    || startDate >= endDate
+    || endDate <= startDate
   ) {
     return res.status(400).json({ error: 'End time must be strictly after start time.' });
+  }
+
+  const now = new Date();
+  const graceMs = 60 * 1000;
+  if (startDate.getTime() < now.getTime() - graceMs) {
+    return res.status(400).json({
+      error: 'Cannot book a time slot in the past. Please choose a current or future start time.'
+    });
+  }
+  if (endDate.getTime() <= now.getTime()) {
+    return res.status(400).json({
+      error: 'Cannot book a time slot in the past. Please choose a future end time.'
+    });
   }
 
   const bookingBody = { ...req.body, user_id: req.user.user_id };
@@ -429,6 +751,99 @@ app.post('/api/bookings', authenticate, async (req, res) => {
   }
 
   try {
+    const [roleRows] = await pool.execute(
+      `SELECT r.role_name, r.requires_approval, r.max_booking_hours, r.max_advance_days, r.concurrent_bookings
+       FROM \`USER\` AS u
+       JOIN ROLE AS r ON r.role_id = u.role_id
+       WHERE u.user_id = ?
+       LIMIT 1`,
+      [req.user.user_id]
+    );
+    const maxBookingHours = roleRows.length ? Number(roleRows[0].max_booking_hours) : null;
+    const durationHours = (endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60);
+    if (Number.isFinite(maxBookingHours) && maxBookingHours > 0 && durationHours > maxBookingHours) {
+      return res.status(400).json({
+        error: `Exceeds your role's maximum booking duration of ${maxBookingHours} hours.`
+      });
+    }
+
+    const [, resourceId, , normalizedStart, normalizedEnd] = validation.values;
+    const maxAdvanceDays = roleRows.length ? Number(roleRows[0].max_advance_days) : null;
+    if (Number.isFinite(maxAdvanceDays) && maxAdvanceDays > 0) {
+      const todayLocalUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+      const [reqYear, reqMonth, reqDay] = normalizedStart.slice(0, 10).split('-').map(Number);
+      const requestedDateUtc = Date.UTC(reqYear, reqMonth - 1, reqDay);
+      const daysAhead = Math.round((requestedDateUtc - todayLocalUtc) / (24 * 60 * 60 * 1000));
+      if (daysAhead > maxAdvanceDays) {
+        const latestDate = new Date(todayLocalUtc + maxAdvanceDays * 24 * 60 * 60 * 1000);
+        const latestAllowed = [
+          latestDate.getUTCFullYear(),
+          String(latestDate.getUTCMonth() + 1).padStart(2, '0'),
+          String(latestDate.getUTCDate()).padStart(2, '0')
+        ].join('-');
+        return res.status(400).json({
+          error: `Advance booking limit exceeded. Your role can book up to ${maxAdvanceDays} days in advance (latest allowed: ${latestAllowed}).`
+        });
+      }
+    }
+    const [overlapRows] = await pool.execute(
+      `SELECT b.booking_id, LOWER(b.status) AS status
+       FROM BOOKING_ITEM AS bi
+       JOIN BOOKING AS b ON b.booking_id = bi.booking_id
+       WHERE bi.resource_id = ?
+         AND LOWER(b.status) IN ('confirmed', 'approved', 'pending')
+         AND ? < bi.end_time
+         AND ? > bi.start_time
+       ORDER BY
+         CASE WHEN LOWER(b.status) IN ('confirmed', 'approved') THEN 0 ELSE 1 END,
+         b.booking_id ASC`,
+      [resourceId, normalizedStart, normalizedEnd]
+    );
+
+    const approvedOverlap = overlapRows.find(
+      (row) => row.status === 'confirmed' || row.status === 'approved'
+    );
+    if (approvedOverlap) {
+      return res.status(409).json({
+        error: 'This resource already has an approved booking for the selected time range.',
+        conflictType: 'approved'
+      });
+    }
+
+    if (overlapRows.length > 0) {
+      const isReviewer = isAdminRole(req.user.role_name) || isFacultyRole(req.user.role_name);
+      if (isReviewer) {
+        return res.status(409).json({
+          error: 'A student already has a pending request for this slot. Review it in Approvals first or pick another time.',
+          conflictType: 'pending',
+          conflictingBookingId: overlapRows[0].booking_id
+        });
+      }
+      return res.status(409).json({
+        error: 'Another pending request already exists for this time slot. Please choose a different time.',
+        conflictType: 'pending'
+      });
+    }
+
+    const concurrentLimit = roleRows.length ? Number(roleRows[0].concurrent_bookings) : null;
+    if (Number.isFinite(concurrentLimit) && concurrentLimit > 0) {
+      const [[concurrentRow]] = await pool.execute(
+        `SELECT COUNT(*) AS overlapping_count
+         FROM BOOKING
+         WHERE user_id = ?
+           AND LOWER(status) IN ('pending', 'confirmed', 'approved')
+           AND start_time < ?
+           AND end_time > ?`,
+        [req.user.user_id, normalizedEnd, normalizedStart]
+      );
+      if (Number(concurrentRow?.overlapping_count) >= concurrentLimit) {
+        return res.status(409).json({
+          error: `Concurrent booking limit reached. Your role allows up to ${concurrentLimit} overlapping active booking(s) at the same time.`,
+          conflictType: 'concurrent_limit'
+        });
+      }
+    }
+
     const [result] = await pool.query(
       'CALL sp_create_booking(?, ?, ?, ?, ?, ?)',
       validation.values
@@ -443,12 +858,44 @@ app.post('/api/bookings', authenticate, async (req, res) => {
 
     const { user_id, resource_id, start_time, end_time } = bookingBody;
     const booking_id = bookingId;
-    console.log('Booking request submitted successfully:', { booking_id, user_id, resource_id, start_time, end_time });
+
+    // Use requires_approval from the user's ROLE row to drive auto-approval.
+    const requiresApproval = roleRows.length ? Boolean(roleRows[0].requires_approval) : true;
+    let finalStatus = 'pending';
+    let autoApproved = false;
+
+    if (!requiresApproval) {
+      let approvalConnection;
+      try {
+        approvalConnection = await pool.getConnection();
+        await approvalConnection.query(
+          "CALL sp_approve_booking(?, ?, 'approved', 'Auto-approved by role policy', @approval_status_code, @approval_message)",
+          [bookingId, req.user.user_id]
+        );
+        const [[approvalResult]] = await approvalConnection.query(
+          'SELECT @approval_status_code AS status_code, @approval_message AS message'
+        );
+        if (Number(approvalResult?.status_code) === 1) {
+          finalStatus = 'confirmed';
+          autoApproved = true;
+        } else {
+          console.warn('Auto-approval skipped for booking:', { booking_id, message: approvalResult?.message });
+        }
+      } finally {
+        if (approvalConnection) approvalConnection.release();
+      }
+    }
+
+    console.log('Booking request submitted successfully:', { booking_id, user_id, resource_id, start_time, end_time, status: finalStatus, auto_approved: autoApproved });
 
     return res.status(201).json({
       success: true,
       booking_id: bookingId,
-      message: 'Booking created successfully.'
+      status: finalStatus,
+      auto_approved: autoApproved,
+      message: autoApproved
+        ? 'Booking confirmed automatically.'
+        : 'Booking request submitted and pending approval.'
     });
 
   } catch (error) {
@@ -494,7 +941,7 @@ app.delete('/api/bookings/:id', authenticate, async (req, res) => {
       return res.status(404).json({ error: 'Booking not found.' });
     }
 
-    const canCancelAny = req.user.is_admin === true || String(req.user.role_name || '').toLowerCase() === 'coordinator';
+    const canCancelAny = isAdminRole(req.user.role_name);
     if (!canCancelAny && Number(bookings[0].user_id) !== Number(req.user.user_id)) {
       await connection.query('ROLLBACK');
       transactionStarted = false;
@@ -587,22 +1034,22 @@ const FALLBACK_MAINTENANCE_SEED = [
   {
     report_id: 'MR-2026-001',
     resource_id: 1,
-    resource_code: 'GPU-DGX-01',
-    equipment_name: 'NVIDIA DGX Station A100-01',
-    resource_name: 'NVIDIA DGX Station A100-01',
-    category: 'GPU Computing Server',
-    issue_summary: 'Routine liquid cooling and PCIe link inspection',
+    resource_code: 'LAB-CMP-01',
+    equipment_name: 'Computer Lab 1',
+    resource_name: 'Computer Lab 1',
+    category: 'Labs',
+    issue_summary: 'Lab PC SSD upgrade and OS image check',
     severity: 'Low',
     status: 'Completed',
     inspection_date: new Date('2026-11-15T13:00:00Z'),
     technician: { name: 'Ramesh Yadav', staff_id: 'TECH-09' },
-    sensor_telemetry: { peak_gpu_temp_celsius: 72.4, fan_rpm: 3800, power_draw_watts: 420 },
+    sensor_telemetry: { workstations_checked: 60, avg_boot_time_sec: 14.2, avg_temp_celsius: 46.5 },
     checklist: [
-      { check_item: 'Liquid coolant transparency and level', passed: true, notes: 'Coolant level topped up.' },
-      { check_item: 'PCIe 4.0 bus link integrity check', passed: true, notes: 'All 8 links at Gen4 x16.' }
+      { check_item: 'SSD health and boot speed check', passed: true, notes: 'Upgraded failing drives and verified OS image.' },
+      { check_item: 'Ethernet port and UPS backup check', passed: true, notes: 'All lab benches online.' }
     ],
-    total_cost_usd: 125.0,
-    downtime_hours: 6.0
+    total_cost_usd: 120.0,
+    downtime_hours: 4.0
   }
 ];
 
