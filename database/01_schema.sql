@@ -29,7 +29,7 @@ CREATE TABLE DEPARTMENT (
 -- ============================================================================
 CREATE TABLE ROLE (
     role_id               INT            AUTO_INCREMENT,
-    role_name             VARCHAR(50)    NOT NULL COMMENT 'e.g. student, faculty, lab_assistant, admin',
+    role_name             VARCHAR(50)    NOT NULL COMMENT 'e.g. student, faculty, admin',
     max_booking_hours     SMALLINT       NOT NULL DEFAULT 4
                                          COMMENT 'Max hours a user with this role may book per day',
     max_advance_days      SMALLINT       NOT NULL DEFAULT 7
@@ -49,12 +49,11 @@ CREATE TABLE ROLE (
     CONSTRAINT chk_concurrent         CHECK (concurrent_bookings > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- Seed the four default roles
+-- Seed the three default roles
 INSERT INTO ROLE (role_name, max_booking_hours, max_advance_days, requires_approval, concurrent_bookings, description)
 VALUES
     ('student',        2,  7, TRUE,  1, 'Undergraduate / postgraduate student'),
     ('faculty',        8, 30, FALSE, 3, 'Teaching or research faculty'),
-    ('lab_assistant',  6, 14, FALSE, 2, 'Lab technician or assistant'),
     ('admin',         24, 90, FALSE, 5, 'System administrator — unrestricted');
 
 -- ============================================================================
