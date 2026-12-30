@@ -26,12 +26,18 @@ async function main() {
     await client.connect();
     const db = client.db(mongoDbName);
     const maintenance = db.collection('maintenance_reports');
-    const equipment = db.collection('equipment');
+    const resources = db.collection('resources');
     print(`Connected to MongoDB database: ${mongoDbName}`);
 
 print("============================================================================");
 print("1. INITIALIZING & CLEANING COLLECTIONS");
 print("============================================================================");
+
+const legacyEquipmentExists = await db.listCollections({ name: 'equipment' }).hasNext();
+if (legacyEquipmentExists) {
+  await db.collection('equipment').drop();
+  print("Dropped legacy 'equipment' collection.");
+}
 
 const maintenanceDelete = await maintenance.deleteMany({});
 print(`Cleared maintenance_reports (${maintenanceDelete.deletedCount} prior documents).`);
@@ -45,7 +51,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-001",
     resource_id: 1,
     resource_code: "LAB-CMP-01",
-    equipment_name: "Computer Lab 1",
+    resource_name: "Computer Lab 1",
     category: "Labs",
     severity: "Low",
     status: "Completed",
@@ -55,7 +61,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-09",
       certification: "Campus IT Systems Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       workstations_checked: 60,
       avg_boot_time_sec: 14.2,
       avg_cpu_temp_celsius: 46.5
@@ -76,7 +82,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-002",
     resource_id: 5,
     resource_code: "LAB-ROB-01",
-    equipment_name: "Robotics Lab",
+    resource_name: "Robotics Lab",
     category: "Labs",
     severity: "Critical",
     status: "In_Progress",
@@ -86,7 +92,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-11",
       certification: "Lab Robotics & Automation Tech"
     },
-    sensor_telemetry: {
+    telemetry: {
       bench_power_voltage_v: 23.8,
       e_stop_latency_ms: 210,
       workbench_units_checked: 8
@@ -107,7 +113,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-003",
     resource_id: 3,
     resource_code: "LAB-AID-01",
-    equipment_name: "AI & Data Science Lab",
+    resource_name: "AI & Data Science Lab",
     category: "Labs",
     severity: "Medium",
     status: "Completed",
@@ -117,7 +123,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-09",
       certification: "Campus IT Systems Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       workstations_checked: 40,
       peak_temp_celsius: 71.0,
       fan_noise_db: 38.5
@@ -138,7 +144,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-004",
     resource_id: 12,
     resource_code: "AV-PRJ-02",
-    equipment_name: "Portable Projector 2",
+    resource_name: "Portable Projector 2",
     category: "Projectors & Displays",
     severity: "High",
     status: "Open",
@@ -148,7 +154,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-10",
       certification: "AV & Display Equipment Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       lamp_hours: 3840,
       measured_lumens: 1620,
       exhaust_temp_celsius: 68.0
@@ -169,7 +175,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-005",
     resource_id: 22,
     resource_code: "KIT-ARD-01",
-    equipment_name: "Arduino & Sensor Kit",
+    resource_name: "Arduino & Sensor Kit",
     category: "Hardware & Media Kits",
     severity: "Medium",
     status: "In_Progress",
@@ -179,7 +185,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-10",
       certification: "Electronics Lab Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       ultrasonic_error_cm: 3.4,
       dht22_temp_offset_c: 0.4,
       kit_components_counted: 28
@@ -201,7 +207,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-006",
     resource_id: 2,
     resource_code: "LAB-CMP-02",
-    equipment_name: "Computer Lab 2",
+    resource_name: "Computer Lab 2",
     category: "Labs",
     severity: "Low",
     status: "Completed",
@@ -211,7 +217,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-09",
       certification: "Campus IT Systems Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       workstations_checked: 60,
       peripherals_replaced: 4,
       active_lan_ports: 60
@@ -231,7 +237,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-007",
     resource_id: 4,
     resource_code: "LAB-IOT-01",
-    equipment_name: "Electronics & IoT Lab",
+    resource_name: "Electronics & IoT Lab",
     category: "Labs",
     severity: "Medium",
     status: "Completed",
@@ -241,7 +247,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-10",
       certification: "Electronics Lab Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       dc_benches_checked: 15,
       soldering_stations_ok: 10,
       ground_continuity_ohm: 0.4
@@ -261,7 +267,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-008",
     resource_id: 6,
     resource_code: "RM-AUD-01",
-    equipment_name: "Main Auditorium",
+    resource_name: "Main Auditorium",
     category: "Rooms & Halls",
     severity: "Low",
     status: "Completed",
@@ -271,7 +277,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-09",
       certification: "Campus IT Systems Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       ac_vents_checked: 12,
       hdmi_wall_plates_ok: 3,
       podium_mic_signal_db: -18.5
@@ -289,7 +295,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-009",
     resource_id: 7,
     resource_code: "RM-SEM-01",
-    equipment_name: "Seminar Hall A",
+    resource_name: "Seminar Hall A",
     category: "Rooms & Halls",
     severity: "Low",
     status: "Completed",
@@ -299,7 +305,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-09",
       certification: "Campus IT Systems Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       projector_lamp_hours: 1120,
       measured_lumens: 3450,
       screen_drop_test: "Nominal"
@@ -317,7 +323,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-010",
     resource_id: 11,
     resource_code: "AV-PRJ-01",
-    equipment_name: "Portable Projector 1",
+    resource_name: "Portable Projector 1",
     category: "Projectors & Displays",
     severity: "Low",
     status: "Completed",
@@ -327,7 +333,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-10",
       certification: "AV & Display Equipment Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       lamp_hours: 980,
       measured_lumens: 3200,
       exhaust_temp_celsius: 52.0
@@ -345,7 +351,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-011",
     resource_id: 15,
     resource_code: "AV-SPK-01",
-    equipment_name: "Portable Bluetooth Speaker",
+    resource_name: "Portable Bluetooth Speaker",
     category: "Speakers & Mics",
     severity: "Low",
     status: "Completed",
@@ -355,7 +361,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-11",
       certification: "Audio Systems Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       battery_health_pct: 91.0,
       max_output_watts: 100,
       bluetooth_range_m: 14.5
@@ -373,7 +379,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-012",
     resource_id: 16,
     resource_code: "AV-SPK-02",
-    equipment_name: "PA Speaker System",
+    resource_name: "PA Speaker System",
     category: "Speakers & Mics",
     severity: "Medium",
     status: "Completed",
@@ -383,7 +389,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-11",
       certification: "Audio Systems Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       noise_floor_db: -64.0,
       channels_tested: 4,
       speaker_impedance_ohm: 8.0
@@ -403,7 +409,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-013",
     resource_id: 17,
     resource_code: "AV-MIC-01",
-    equipment_name: "Wireless Handheld Mic 1",
+    resource_name: "Wireless Handheld Mic 1",
     category: "Speakers & Mics",
     severity: "Low",
     status: "Completed",
@@ -413,7 +419,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-11",
       certification: "Audio Systems Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       uhf_signal_strength_pct: 96.0,
       battery_voltage_v: 3.1,
       dropout_count: 0
@@ -433,7 +439,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-014",
     resource_id: 19,
     resource_code: "AV-MIC-03",
-    equipment_name: "Collar / Lapel Mic",
+    resource_name: "Collar / Lapel Mic",
     category: "Speakers & Mics",
     severity: "Medium",
     status: "Completed",
@@ -443,7 +449,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-11",
       certification: "Audio Systems Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       receiver_signal_pct: 92.0,
       battery_voltage_v: 3.0,
       clip_integrity: "Good"
@@ -463,7 +469,7 @@ const maintenanceDocuments = [
     report_id: "MR-2026-015",
     resource_id: 20,
     resource_code: "KIT-CAM-01",
-    equipment_name: "DSLR Camera Kit",
+    resource_name: "DSLR Camera Kit",
     category: "Hardware & Media Kits",
     severity: "Low",
     status: "Completed",
@@ -473,7 +479,7 @@ const maintenanceDocuments = [
       staff_id: "TECH-10",
       certification: "AV & Display Equipment Technician"
     },
-    sensor_telemetry: {
+    telemetry: {
       shutter_count: 14820,
       battery_health_pct: 93.0,
       autofocus_accuracy: "Nominal"
@@ -510,17 +516,14 @@ const inspectionIssues = {
 };
 
 maintenanceDocuments.forEach((report) => {
-  report.resource_name = report.equipment_name;
   report.issue_summary = inspectionIssues[report.resource_id] || 'Scheduled equipment inspection';
-  report.created_at = report.inspection_date;
-  report.telemetry = report.sensor_telemetry;
 });
 
 const insertResult = await maintenance.insertMany(maintenanceDocuments);
 print(`Successfully inserted ${insertResult.insertedIds ? Object.keys(insertResult.insertedIds).length : 15} documents into 'maintenance_reports'.`);
 
 // Resource inventory snapshot mirrors the seeded MySQL RESOURCE records (22 resources).
-const equipmentDocuments = [
+const resourceDocuments = [
   { resource_id: 1,  resource_code: 'LAB-CMP-01', resource_name: 'Computer Lab 1',             resource_type_id: 1, category: 'Labs',                  location_id: 1,  capacity: 60,  status: 'available',         description: null },
   { resource_id: 2,  resource_code: 'LAB-CMP-02', resource_name: 'Computer Lab 2',             resource_type_id: 1, category: 'Labs',                  location_id: 2,  capacity: 60,  status: 'available',         description: null },
   { resource_id: 3,  resource_code: 'LAB-AID-01', resource_name: 'AI & Data Science Lab',      resource_type_id: 1, category: 'Labs',                  location_id: 3,  capacity: 40,  status: 'available',         description: null },
@@ -543,15 +546,15 @@ const equipmentDocuments = [
   { resource_id: 20, resource_code: 'KIT-CAM-01', resource_name: 'DSLR Camera Kit',            resource_type_id: 5, category: 'Hardware & Media Kits', location_id: 14, capacity: 1,   status: 'available',         description: 'Camera + Lens + Bag' },
   { resource_id: 21, resource_code: 'KIT-TRP-01', resource_name: 'Tripod Stand',               resource_type_id: 5, category: 'Hardware & Media Kits', location_id: 14, capacity: 1,   status: 'available',         description: 'Adjustable' },
   { resource_id: 22, resource_code: 'KIT-ARD-01', resource_name: 'Arduino & Sensor Kit',       resource_type_id: 5, category: 'Hardware & Media Kits', location_id: 15, capacity: 1,   status: 'under_maintenance', description: 'Complete Starter Kit' }
-].map((item) => ({ ...item, equipment_name: item.resource_name, source_table: 'RESOURCE', synced_at: new Date() }));
+].map((item) => ({ ...item, source_table: 'RESOURCE', synced_at: new Date() }));
 
-const equipmentDelete = await equipment.deleteMany({});
-print(`Cleared equipment (${equipmentDelete.deletedCount} prior documents).`);
-await equipment.createIndex({ resource_id: 1 }, { unique: true });
-await equipment.createIndex({ resource_code: 1 }, { unique: true });
-const equipmentInsert = await equipment.insertMany(equipmentDocuments);
+const resourcesDelete = await resources.deleteMany({});
+print(`Cleared resources (${resourcesDelete.deletedCount} prior documents).`);
+await resources.createIndex({ resource_id: 1 }, { unique: true });
+await resources.createIndex({ resource_code: 1 }, { unique: true });
+const resourcesInsert = await resources.insertMany(resourceDocuments);
 await maintenance.createIndex({ report_id: 1 }, { unique: true });
-print(`Inserted ${Object.keys(equipmentInsert.insertedIds).length} equipment documents.`);
+print(`Inserted ${Object.keys(resourcesInsert.insertedIds).length} documents into 'resources'.`);
 
 print("\n============================================================================");
 print("3. READ AND AGGREGATION VERIFICATION");
@@ -564,7 +567,7 @@ const activeHighSeverity = await maintenance.find(
     severity: { $in: ["High", "Critical"] },
     status: { $in: ["In_Progress", "Open"] }
   },
-  { report_id: 1, resource_code: 1, equipment_name: 1, severity: 1, status: 1, total_cost_usd: 1, "technician.name": 1 }
+  { projection: { report_id: 1, resource_code: 1, resource_name: 1, severity: 1, status: 1, total_cost_usd: 1, "technician.name": 1 } }
 ).toArray();
 printjson(activeHighSeverity);
 
@@ -572,7 +575,7 @@ printjson(activeHighSeverity);
 print("\n>>> READ 2: High-Expense Reports (total_cost_usd > 200.00):");
 const highCostReports = await maintenance.find(
   { total_cost_usd: { $gt: 200.00 } },
-  { report_id: 1, resource_code: 1, equipment_name: 1, category: 1, total_cost_usd: 1, parts_replaced: 1 }
+  { projection: { report_id: 1, resource_code: 1, resource_name: 1, category: 1, total_cost_usd: 1, parts_replaced: 1 } }
 ).toArray();
 printjson(highCostReports);
 
@@ -625,9 +628,9 @@ printjson(aggregationResults);
 print("\n============================================================================");
 print("NOSQL SETUP COMPLETED SUCCESSFULLY");
 print(`maintenance_reports: ${await maintenance.countDocuments({})} documents`);
-print(`equipment: ${await equipment.countDocuments({})} documents`);
-print('Equipment resource codes:');
-printjson(await equipment.find({}, { projection: { _id: 0, resource_code: 1 } }).sort({ resource_id: 1 }).toArray());
+print(`resources: ${await resources.countDocuments({})} documents`);
+print('Resource codes:');
+printjson(await resources.find({}, { projection: { _id: 0, resource_code: 1 } }).sort({ resource_id: 1 }).toArray());
 print("============================================================================");
   } finally {
     await client.close();
